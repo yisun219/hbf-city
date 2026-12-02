@@ -52,7 +52,8 @@ import { createSky } from './world/sky'
  *   lang=en|zh   theme=day|night   view=home|overview|stack   stack=0..5
  *   open=0..1    die=0..15   scale=1..12   labels=0|1   select=<id>  focus=<id>
  *   model=deepseek-v3|qwen3-235b|hunyuan3   workload=toC|toB|coding|thinking
- *   policy=hbflex|arrival   width=1|4|16   load=<x suggested>   speed=<sim s per s>
+ *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel   width=1|4|16
+ *   load=<x suggested>   speed=<sim s per s>
  *   play=0|1   skip=<hours simulated before the first frame>   blocks=state|wear
  *   tour=<stop 1..8>   settle=1 jumps animations to their targets
  * ==========================================================================*/

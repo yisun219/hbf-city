@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { HBF, stackBytes } from '../src/core/hbf-spec'
 import { MODELS, activeBytesPerToken, weightBytesTouched } from '../src/sim/models'
-import { BLOCKS, PAGES_PER_SB, SbState, createStore, domainDies } from '../src/sim/store'
+import { BLOCKS, PAGES_PER_SB, POLICIES, SbState, createStore, domainDies } from '../src/sim/store'
+import type { PolicyId } from '../src/sim/store'
 import { TRACES, makeRng, planSession, sampleQuantiles } from '../src/sim/workload'
 import { createSim, suggestedLoad } from '../src/sim/sim'
 
@@ -110,11 +111,12 @@ describe('KV store', () => {
     }
   })
 
-  for (const policy of ['arrival', 'hbflex'] as const) {
+  for (const policy of Object.keys(POLICIES) as PolicyId[]) {
     it(`${policy}: keeps runs, counts and free lists consistent under random traffic`, () => {
       const s = createStore(policy, MODELS['qwen3-235b'].weightBytes, 4)
       const rng = makeRng(3)
-      const live: number[] = []
+      // sessions of one to three requests, evicted together
+      const live: number[][] = []
       let id = 0
       let t = 0
       for (let step = 0; step < 6000; step++) {
@@ -124,16 +126,21 @@ describe('KV store', () => {
           s.invalidate(live[k], t)
           live.splice(k, 1)
         } else {
-          const pages = 1 + Math.floor(rng() * 900)
-          s.write(id, Math.floor(rng() * s.domains), Math.floor(t / 600), pages, t)
-          live.push(id++)
+          const d = Math.floor(rng() * s.domains)
+          const session = id
+          const reqs: number[] = []
+          for (let n = 1 + Math.floor(rng() * 3); n > 0; n--) {
+            s.write(id, d, Math.floor(t / 600), 1 + Math.floor(rng() * 300), t, session)
+            reqs.push(id++)
+          }
+          live.push(reqs)
         }
         s.reclaim(t)
         if (step % 1000 === 0) s.check()
       }
       s.check()
       let total = 0
-      for (const r of live) total += s.pagesOf(r)
+      for (const reqs of live) for (const r of reqs) total += s.pagesOf(r)
       expect(total).toBe(s.stats.validPages)
       for (let sb = 0; sb < s.state.length; sb++) {
         if (s.state[sb] === SbState.Weights) expect(s.erase[sb]).toBe(0)
@@ -141,12 +148,56 @@ describe('KV store', () => {
     })
   }
 
+  it('evicts a session’s requests together, copying only other sessions’ pages', () => {
+    const s = createStore('arrival', 0, 4)
+    // session 1's two requests sandwich session 2's in one shared block
+    s.write(1, 0, 0, 100, 0, 1)
+    s.write(2, 0, 0, 100, 1, 2)
+    s.write(3, 0, 0, 100, 2, 1)
+    s.invalidate([1, 3], 3)
+    expect(s.stats.gcPages).toBe(100)
+    expect(s.stats.erases).toBe(1)
+    expect(s.pagesOf(2)).toBe(100)
+    s.check()
+  })
+
+  it('per-session blocks never mix sessions, so eviction erases without copying', () => {
+    const s = createStore('flashaccel', 0, 4)
+    // two sessions take turns writing in one domain
+    for (let i = 0; i < 6; i++) s.write(i, 0, 0, 300, i, i % 2)
+    const before = s.stats.writtenPages
+    s.invalidate([0, 2, 4], 10)
+    // session 0's 900 pages filled one block of its own and part of a second:
+    // both are erased, and nothing of session 1 had to be copied out
+    expect(s.stats.gcPages).toBe(0)
+    expect(s.stats.erases).toBe(2)
+    expect(s.stats.writtenPages).toBe(before - 900)
+    expect(s.pagesOf(1) + s.pagesOf(3) + s.pagesOf(5)).toBe(900)
+    s.check()
+  })
+
+  it('HBFlex GC copies keep their lifetime label', () => {
+    const s = createStore('hbflex-pack', 0, 4)
+    // block 0: requests 1 and 2 (label 0) fill it; block 1: label 1; block 2: label 0 again
+    s.write(1, 0, 0, 300, 0, 1)
+    s.write(2, 0, 0, 212, 1, 2)
+    s.write(3, 0, 1, 50, 2, 3)
+    s.write(4, 0, 0, 100, 3, 4)
+    expect([s.written[0], s.written[1], s.written[2]]).toEqual([512, 50, 100])
+    s.invalidate([1], 4)
+    // request 2's pages moved into label 0's open block, not label 1's or a GC block
+    expect(s.stats.gcPages).toBe(212)
+    expect(s.stats.erases).toBe(1)
+    expect([s.written[1], s.written[2], s.written[3]]).toEqual([50, 312, 0])
+    s.check()
+  })
+
   it('arrival order copies other requests’ pages when it reclaims immediately', () => {
     const s = createStore('arrival', 0, 4)
     // two requests interleave in one domain, then the first is evicted
     s.write(1, 0, 0, 100, 0)
     s.write(2, 0, 0, 100, 1)
-    s.invalidate(1, 2)
+    s.invalidate([1], 2)
     expect(s.stats.gcPages).toBe(100)
     expect(s.stats.erases).toBe(1)
     expect(s.pagesOf(2)).toBe(100)
@@ -157,7 +208,7 @@ describe('KV store', () => {
     const s = createStore('hbflex', 0, 4)
     s.write(1, 0, 0, 100, 0)
     s.write(2, 0, 0, 100, 1)
-    s.invalidate(1, 2)
+    s.invalidate([1], 2)
     expect(s.stats.gcPages).toBe(0)
     expect(s.stats.erases).toBe(0)
     expect(s.stats.validPages).toBe(100)
@@ -217,16 +268,32 @@ describe('serving simulator', () => {
     sim.store.check()
   })
 
-  it('amplifies writes more with arrival order than with HBFlex packing on the same workload', () => {
-    const arrival = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'arrival', load: 1, seed: 9 })
-    const hbflex = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'hbflex', load: 1, seed: 9 })
-    arrival.run(3 * 3600)
-    hbflex.run(3 * 3600)
+  it('orders the policies by write amplification as their designs predict', () => {
+    const run = (policy: PolicyId) => {
+      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, load: 1, seed: 9 })
+      sim.run(3 * 3600)
+      sim.store.check()
+      return sim
+    }
+    const arrival = run('arrival')
+    const pack = run('hbflex-pack')
+    const hbflex = run('hbflex')
+    const greedy = run('greedy')
+    const isolated = run('flashaccel')
+    // HBFlex's ablation in order: each step copies less
     expect(arrival.waf()).toBeGreaterThan(2 * hbflex.waf())
+    expect(pack.waf()).toBeLessThan(arrival.waf())
+    expect(pack.waf()).toBeGreaterThan(hbflex.waf())
     // at full trace load, about twice what one GPU sustains, GC copies a third extra
     expect(hbflex.waf()).toBeLessThan(1.5)
-    arrival.store.check()
-    hbflex.store.check()
+    expect(greedy.waf()).toBeLessThan(1.5)
+    // blocks of its own per session: nothing is ever copied, and only stripe padding remains
+    expect(isolated.store.stats.gcPages).toBe(0)
+    expect(isolated.waf()).toBeLessThan(1.01)
+    // but its blocks are erased partly written, so it erases more per byte than HBFlex
+    expect(isolated.store.stats.erases / isolated.logicalBytes()).toBeGreaterThan(hbflex.store.stats.erases / hbflex.logicalBytes())
+    // and the unwritten ends of open blocks hold capacity no other session can use
+    expect(isolated.capacity().open).toBeGreaterThan(5 * hbflex.capacity().open)
   })
 
   it('never loses a page when a domain runs out of room, so write amplification stays at least 1', () => {
@@ -253,12 +320,13 @@ describe('serving simulator', () => {
     expect(sim.now - s2).toBeLessThan(612)
   })
 
-  it('splits capacity into valid, awaiting erase and free, which add up', () => {
+  it('splits capacity into valid, awaiting erase, open and free, which add up', () => {
     const sim = createSim({ model: 'hunyuan3', workload: 'thinking', load: suggestedLoad('hunyuan3', 'thinking'), seed: 4 })
     sim.run(2 * 3600)
     const c = sim.capacity()
-    expect(c.valid + c.reclaimable + c.free).toBeCloseTo(1, 9)
+    expect(c.valid + c.reclaimable + c.open + c.free).toBeCloseTo(1, 9)
     expect(c.free).toBeGreaterThanOrEqual(0)
+    expect(c.open).toBeGreaterThan(0)
     expect(c.reclaimable).toBeGreaterThanOrEqual(0)
   })
 

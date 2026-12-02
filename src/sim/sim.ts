@@ -270,9 +270,10 @@ export interface Sim {
   /**
    * Shares of KV capacity: valid pages; pages that need an erase before they
    * can be written again (invalid pages and the unwritten tails of closed
-   * blocks); and free pages (erased blocks and open blocks' tails).
+   * blocks); the unwritten tails of open blocks, which only the writers they
+   * are open for can fill; and erased blocks.
    */
-  capacity(): { valid: number; reclaimable: number; free: number }
+  capacity(): { valid: number; reclaimable: number; open: number; free: number }
   wear(): WearStats
   logicalBytes(): number
 }
@@ -467,7 +468,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     let pages = Math.floor(r.pend / stripe)
     if (final && r.pend - pages * stripe > 0) pages++
     if (pages <= 0) return
-    const left = store.write(r.id, r.s.domain, r.s.label, pages, now)
+    const left = store.write(r.id, r.s.domain, r.s.label, pages, now, r.s.id)
     const done = pages - left
     // a padded final stripe empties the buffer; refused stripes stay staged
     if (left === 0) r.pend = final ? 0 : r.pend - pages * stripe
@@ -487,7 +488,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     for (const [id, s] of lru) {
       if (store.stats.validPages <= target) break
       if (s.running > 0) continue
-      for (const rid of s.reqs) store.invalidate(rid, now)
+      store.invalidate(s.reqs, now)
       // KV of an evicted session that never reached flash is no longer needed
       for (const r of stalled) if (r.s === s) r.pend = 0
       s.reqs.length = 0
@@ -724,11 +725,12 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       return (store.stats.hostPages + store.stats.gcPages) / store.kvPages
     },
     capacity() {
-      let freePages = store.openTailPages()
+      let freePages = 0
       for (let d = 0; d < domains; d++) freePages += store.freeCount(d) * store.pagesPerSuperblock
       const valid = store.stats.validPages / store.kvPages
+      const open = store.openTailPages() / store.kvPages
       const free = freePages / store.kvPages
-      return { valid, reclaimable: Math.max(0, 1 - valid - free), free }
+      return { valid, reclaimable: Math.max(0, 1 - valid - open - free), open, free }
     },
     wear() {
       const mean = store.stats.erases / Math.max(1, store.kvSuperblocks)

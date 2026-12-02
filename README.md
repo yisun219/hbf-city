@@ -81,7 +81,8 @@ URL parameters, for links and screenshots: `lang=en|zh`,
 `theme=light|dark`, `view=overview|stack`, `stack=0..5`, `open=0..1`,
 `die=0..15`, `select=<component id>`, `focus=<component id>`, `scale=1..12`,
 `labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3`,
-`workload=toC|toB|coding|thinking`, `policy=hbflex|arrival`, `width=1|4|16`,
+`workload=toC|toB|coding|thinking`,
+`policy=arrival|hbflex-pack|hbflex|greedy|flashaccel`, `width=1|4|16`,
 `load=<multiplier>`, `speed=<sim s per s>`, `play=0|1`,
 `skip=<hours to simulate before the first frame>`, `blocks=state|wear`,
 `tour=1..8`, and `settle=1` to skip animations. A link's `lang` and `theme`
@@ -127,8 +128,8 @@ garbage-collection work, added together because they share the same planes.
 | Workload | Synthetic sessions from statistics computed from four 2-hour production traces: To-C chat, To-B API, Coding, Thinking | Qwen-Bailian traces (Wang et al., arXiv 2506.02634) |
 | Load | The default is the share of a trace one GPU sustains with HBFlex packing, with room to spare, from a small model of the iteration (batch by Little's law, length-biased contexts, the slowest domain, the prefill chunk on one or two domains, GC). The tests run every model and workload at it for eight hours and require that no queue builds | this simulator |
 | Writes | KV collects in base-die SRAM and is programmed a stripe at a time; one block number is used on all 32 planes of a die together, at one page number. A write the store cannot place yet stays in SRAM and is retried; no page is ever dropped | OCP §5.4, §5.7, §11.2.2 |
-| Eviction | Least-recently-used sessions are evicted when valid KV passes 90% of capacity, down to 85% | HBFlex §5.4 (90%); 85% is this simulator's choice |
-| Policies | **Arrival order, immediate reclaim**, a stand-in for the baseline that HBFlex compares against (the paper does not define it), and **HBFlex lifetime packing, delayed reclaim**: blocks labelled by root-request start time (the 10-minute window is this simulator's choice), reclaimed when a domain is 95% written, fully stale blocks first and then the least-valid ones at least a quarter stale, with two blocks per domain kept for GC copies; a request whose interval has no open block opens a free one, or shares the one with the closest label once the domain has eight open blocks or is down to its GC reserve | HBFlex §5.4 |
+| Eviction | Least-recently-used sessions are evicted when valid KV passes 90% of capacity, down to 85%, and a little at a time whenever a write finds no room anywhere (with blocks per session, capacity runs out in half-written blocks long before valid KV reaches 90%) | HBFlex §5.4 (90%); 85% and eviction on refused writes are this simulator's choice |
+| Policies | Five, each a placement (one shared log in arrival order, a block per lifetime label, or blocks of its own per session) and a reclaim timing (at eviction, copying other sessions' valid pages out first; or delayed until a domain is 95% written, then fully stale blocks first and the least-valid ones at least a quarter stale, with two blocks per domain kept for GC copies). **Baseline: arrival order**, shared and immediate, a stand-in for HBFlex's baseline (11.98× in its Fig. 19), which the paper does not define. **HBFlex: packing only**, labels and immediate, the middle step of that figure (1.24× there). **HBFlex: full scheme**, labels and delayed (1.04× there): blocks labelled by root-request start time (the 10-minute window is this simulator's choice), GC copies keep their label, and a session whose interval has no open block opens a free one, or shares the one with the closest label once the domain has eight open or is down to its GC reserve. **Log + greedy GC**, shared and delayed: a log-structured FTL with greedy GC, whose write amplification Hu et al. analyse (SYSTOR 2009). **FlashAccel: per session**, blocks of its own per session and immediate, so nothing is ever copied | HBFlex §5.4, §6.4; FlashAccel §6.1 (arXiv 2607.10186); Park et al., IEEE CAL 2026 |
 
 Nothing here does wear leveling: free blocks are taken in queue order.
 OCP §11.4 recommends enabling base-die or host-controlled wear leveling; the
@@ -195,7 +196,9 @@ vision.
   arrangement.
 - Block colours come from the simulator, not from a measurement, and its
   block unit is coarser than HBFlex's per-plane blocks, so its write
-  amplification is not HBFlex's published number.
+  amplification is not HBFlex's published number. The gap is widest for
+  packing alone: with immediate reclaim a coarse block mixes many sessions,
+  and evicting any of them copies the rest.
 
 ## How it is built
 

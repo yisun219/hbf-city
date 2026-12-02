@@ -123,8 +123,8 @@ const STOPS: Stop[] = [
   {
     title: { en: 'Your turn', zh: '自己试试' },
     body: {
-      en: 'Use the scenario card on the left: switch to arrival-order allocation and watch write amplification and GC copies climb, or change the model or workload. Click anything to read what it is and where each number comes from.',
-      zh: '用左边的场景卡试试：换成“按到达顺序”分配，看写放大和 GC 搬运怎么涨；也可以换模型或业务。点任何东西，都能看到它是什么、每个数字从哪来。',
+      en: 'Use the scenario card on the left: switch the allocation to the arrival-order baseline and watch write amplification and GC copies climb, or try FlashAccel’s blocks per session, which copy nothing but strand capacity in half-written blocks. Change the model or workload too. Click anything to read what it is and where each number comes from.',
+      zh: '用左边的场景卡试试：把分配策略换成“基线：按到达顺序”，看写放大和 GC 搬运怎么涨；或者换成“FlashAccel：会话独占”，它什么都不用搬，却有不少容量卡在没写满的 block 里。也可以换模型或业务。点任何东西，都能看到它是什么、每个数字从哪来。',
     },
     enter(api) {
       api.select(null)

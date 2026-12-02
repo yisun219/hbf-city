@@ -474,6 +474,25 @@ button {
   color: var(--ink-faint);
 }
 
+/* a policy's four choices, under its dropdown and aligned with it */
+.spec {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 1px 10px;
+  margin: 5px 0 2px 80px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.spec dt {
+  color: var(--ink-faint);
+}
+
+.spec dd {
+  margin: 0;
+  color: var(--ink-dim);
+}
+
 .row {
   display: grid;
   grid-template-columns: auto 1fr 44px;

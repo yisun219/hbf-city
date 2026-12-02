@@ -20,31 +20,35 @@ import { HBF } from '../core/hbf-spec'
  * rows of every die. This store never erases them: data refresh (OCP §11.5,
  * typically every 24-48 hours and after a read-count limit) is not modelled.
  *
- * Policies:
- *   arrival  all requests in a domain share one open superblock in arrival
- *            order; evicting a request reclaims every superblock it touched at
- *            once, copying the other requests' valid pages first. A stand-in
- *            for the baseline HBFlex compares against, which the paper reports
- *            (average WAF 11.98x) but does not define.
- *   hbflex   HBFlex's lifetime-labelled packing (HBFlex §5.4 labels blocks by
- *            root-request start time; the 10-minute window is this store's
- *            choice) and delayed reclamation: eviction only marks pages
- *            invalid, and a domain reclaims once 95 % of its KV superblocks are
- *            written (HBFlex §5.4: "GC at 95%"). With no block for its
- *            interval, a request opens a free one or shares the open block
- *            with the closest label (§5.4). Reclaiming until 10 % are free,
- *            entirely invalid superblocks first and then the least-valid ones
- *            that are at least a quarter stale, is this store's choice.
+ * Policies. A policy is two choices (PolicySpec):
+ *   place    which open superblock a write goes to: one shared log per
+ *            domain in arrival order; one per lifetime label (HBFlex §5.4);
+ *            or blocks of its own per session, so no block ever holds two
+ *            sessions' KV (FlashAccel §6.1)
+ *   reclaim  immediate: evicting a session reclaims every superblock it
+ *            touched at once, copying other sessions' valid pages out first.
+ *            delayed: eviction only marks pages invalid, and a domain
+ *            reclaims once 95 % of its KV superblocks are written (HBFlex
+ *            §5.4 "GC at 95%"), until 10 % are free (this store's choice):
+ *            entirely invalid superblocks first, oldest first, then the
+ *            least-valid ones (greedy), if at least a quarter stale
+ * The policies offered, and the papers they come from, are in POLICIES.
  *
- * No page is ever dropped. GC copies need somewhere to go, so hbflex keeps
- * GC_RESERVE free superblocks per domain that host writes may not take; a
- * write that finds no room in its domain spills to the domain with the most
- * free blocks, and if none has room it is refused and stays in base-die SRAM
- * until eviction frees space.
+ * GC copies keep their placement: under label placement they go to a block
+ * of their own label, or the closest one open (HBFlex §5.4: "GC-relocated
+ * pages retain these labels"). The shared log reclaimed immediately writes
+ * them into the log; the delayed one gives them an open block of their own.
+ *
+ * No page is ever dropped. GC copies need somewhere to go, so delayed
+ * policies keep GC_RESERVE free superblocks per domain that host writes may
+ * not take; a write that finds no room in its domain spills to the domain
+ * with the most free blocks, and if none has room it is refused and stays in
+ * base-die SRAM until eviction frees space.
  *
  * Free superblocks are taken in queue order and nothing here looks at erase
  * counts: this store shows what wear looks like without wear leveling, which
- * OCP §11.4 recommends enabling in the base die or the host.
+ * OCP §11.4 recommends enabling in the base die or the host. Weights are never
+ * moved, so their blocks are never erased.
  * ==========================================================================*/
 
 export const DIES = HBF.stacksPerGpu * HBF.diesPerStack
@@ -65,30 +69,51 @@ export enum SbState {
   Closed = 3,
 }
 
-export type PolicyId = 'arrival' | 'hbflex'
+/** Which open superblock a host write goes to. */
+export type Placement = 'shared' | 'label' | 'session'
+/** When the space of evicted KV is reclaimed. */
+export type ReclaimTiming = 'immediate' | 'delayed'
 
-/** Block-allocation policies. The interface text for each lives in core/i18n (pol.*). */
-export const POLICIES: Record<PolicyId, { name: string }> = {
-  arrival: { name: 'Arrival order, immediate reclaim (stand-in for HBFlex’s baseline)' },
-  hbflex: { name: 'HBFlex: lifetime packing, delayed reclaim' },
+export interface PolicySpec {
+  place: Placement
+  reclaim: ReclaimTiming
+  /** heading the scenario card lists it under (i18n key) */
+  group: 'pg.hbflex' | 'pg.other'
 }
 
-/** HBFlex reclaim thresholds, as fractions of a domain's KV superblocks. */
+export type PolicyId = 'arrival' | 'hbflex-pack' | 'hbflex' | 'greedy' | 'flashaccel'
+
+/**
+ * Block-allocation policies, in the order the scenario card lists them. The
+ * first three are HBFlex's write-amplification ablation (HBFlex §6.4,
+ * Fig. 19: 11.98x, 1.24x, 1.04x on average); the interface text and sources
+ * for each live in core/i18n (pol.<id>.short, pol.<id>.detail).
+ */
+export const POLICIES: Record<PolicyId, PolicySpec> = {
+  arrival: { place: 'shared', reclaim: 'immediate', group: 'pg.hbflex' },
+  'hbflex-pack': { place: 'label', reclaim: 'immediate', group: 'pg.hbflex' },
+  hbflex: { place: 'label', reclaim: 'delayed', group: 'pg.hbflex' },
+  greedy: { place: 'shared', reclaim: 'delayed', group: 'pg.other' },
+  flashaccel: { place: 'session', reclaim: 'immediate', group: 'pg.other' },
+}
+
+/** Delayed reclaim thresholds, as fractions of a domain's KV superblocks. */
 export const RECLAIM_START_FREE = 0.05
 export const RECLAIM_STOP_FREE = 0.1
 /** Lifetime-label window for HBFlex packing, seconds. */
 export const LABEL_WINDOW = 600
 /**
- * Open superblocks per domain for host labels under hbflex. Sessions last up
- * to an hour, so about six 10-minute labels are live at once; a label beyond
- * the limit shares the open block with the closest label (HBFlex §5.4).
+ * Open superblocks per domain under label placement. Sessions last up to an
+ * hour, so about six 10-minute labels are live at once; a label beyond the
+ * limit shares the open block with the closest label (HBFlex §5.4).
  */
 export const MAX_OPEN = 8
-/** Free superblocks per domain kept for GC copies under hbflex; host writes may not take them. */
+/** Free superblocks per domain kept for GC copies under delayed reclaim; host writes may not take them. */
 export const GC_RESERVE = 2
 /** A GC victim must be at least this stale: copying out a nearly full block frees almost nothing. */
 export const VICTIM_MAX_VALID = Math.floor(PAGES_PER_SB * 0.75)
-const GC_LABEL = -1
+/** Open-block key of the delayed shared log's GC copies; placement keys (labels, session ids) are never negative. */
+const GC_KEY = -1
 
 /** Dies of a domain: stack-major, strided so a domain's dies interleave in the stack. */
 export function domainDies(width: InterleaveWidth, domain: number): number[] {
@@ -129,6 +154,7 @@ export interface StoreStats {
 
 export interface Store {
   readonly policy: PolicyId
+  readonly spec: PolicySpec
   readonly width: InterleaveWidth
   readonly domains: number
   readonly stripeBytes: number
@@ -153,10 +179,15 @@ export interface Store {
   readonly pagesPerSuperblock: number
   /** unwritten pages at the end of every open superblock: writable without an erase */
   openTailPages(): number
-  write(req: number, domain: number, label: number, pages: number, now: number): number
-  /** Invalidate every page of a request. Immediate-reclaim policies erase here. */
-  invalidate(req: number, now: number): void
-  /** Background reclamation (HBFlex). Returns erases performed. */
+  /**
+   * Append `pages` stripe-pages of request `req` in `domain`. `label` is its
+   * lifetime label and `session` its session (placement keys). Returns the
+   * pages that found no room anywhere.
+   */
+  write(req: number, domain: number, label: number, pages: number, now: number, session?: number): number
+  /** Invalidate every page of these requests (evicted together). Immediate-reclaim policies erase here. */
+  invalidate(reqs: readonly number[], now: number): void
+  /** Background reclamation (delayed policies). Returns erases performed. */
   reclaim(now: number): number
   pagesOf(req: number): number
   clearDirty(): void
@@ -165,6 +196,11 @@ export interface Store {
 }
 
 export function createStore(policy: PolicyId, weightBytes: number, width: InterleaveWidth = 4): Store {
+  const spec = POLICIES[policy]
+  const delayed = spec.reclaim === 'delayed'
+  /** open-block key of a shared log's GC copies (see the header) */
+  const gcKey = delayed ? GC_KEY : 0
+
   const domains = DIES / width
   const N = domains * BLOCKS
   const stripeBytes = width * DIE_STRIPE_BYTES
@@ -173,12 +209,15 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   const valid = new Uint16Array(N)
   const erase = new Uint32Array(N)
   const closedAt = new Float64Array(N)
+  /** placement key an open superblock is filed under */
+  const openKey = new Float64Array(N)
 
   const weightRows = Math.min(BLOCKS - 8, Math.ceil(weightBytes / (DIES * DIE_ROW_BYTES)))
   const kvPerDomain = BLOCKS - weightRows
   const kvSuperblocks = domains * kvPerDomain
   const kvPages = kvSuperblocks * PAGES_PER_SB
 
+  // Free block indices per domain, a ring buffer in freeQ[d * BLOCKS ...].
   const freeQ = new Int32Array(N)
   const freeHead = new Int32Array(domains)
   const freeLen = new Int32Array(domains)
@@ -198,20 +237,6 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     dirty[dirtyCount++] = sb
   }
 
-  for (let d = 0; d < domains; d++) {
-    for (let b = 0; b < BLOCKS; b++) {
-      const sb = d * BLOCKS + b
-      if (b < weightRows) {
-        state[sb] = SbState.Weights
-        written[sb] = PAGES_PER_SB
-        valid[sb] = PAGES_PER_SB
-      } else {
-        freeQ[d * BLOCKS + freeLen[d]++] = b
-      }
-      mark(sb)
-    }
-  }
-
   /* ---- runs: (request, superblock, pages), doubly linked both ways ------------ */
   let cap = 1 << 15
   let runReq = new Int32Array(cap)
@@ -225,6 +250,8 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   let used = 0
   const sbHead = new Int32Array(N).fill(-1)
   const reqHead = new Map<number, number>()
+  /** placement key of every request with pages: its label or session */
+  const reqKey = new Map<number, number>()
 
   function grow(): void {
     const n = cap * 2
@@ -294,15 +321,23 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     freeLen[d]++
   }
 
+  for (let d = 0; d < domains; d++) {
+    for (let b = 0; b < BLOCKS; b++) {
+      const sb = d * BLOCKS + b
+      if (b < weightRows) {
+        state[sb] = SbState.Weights
+        written[sb] = PAGES_PER_SB
+        valid[sb] = PAGES_PER_SB
+      } else {
+        putFree(sb)
+      }
+      mark(sb)
+    }
+  }
+
   function closeSb(sb: number, now: number): void {
     if (state[sb] !== SbState.Open) return
-    const m = open[Math.floor(sb / BLOCKS)]
-    for (const [k, v] of m) {
-      if (v === sb) {
-        m.delete(k)
-        break
-      }
-    }
+    open[Math.floor(sb / BLOCKS)].delete(openKey[sb])
     state[sb] = SbState.Closed
     closedAt[sb] = now
     mark(sb)
@@ -328,38 +363,37 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     mark(sb)
   }
 
-  function openFor(d: number, lab: number, now: number, gc: boolean): number {
+  function openFor(d: number, key: number, gc: boolean): number {
     const m = open[d]
-    const cur = m.get(lab)
+    const cur = m.get(key)
     if (cur !== undefined) return cur
-    if (policy === 'hbflex' && !gc) {
-      // HBFlex §5.4: with no block for this interval, open a free block for it
-      // "or use a block with the closest label". Host labels may hold at most
-      // MAX_OPEN blocks, and the GC reserve is not theirs to take; past either
-      // limit, share the closest label's open block instead of closing a block
-      // half written (a half-written closed block is GC's cheapest victim, and
-      // recycling it over and over wears a few blocks out fast).
-      const hostOpen = m.size - (m.has(GC_LABEL) ? 1 : 0)
-      if (hostOpen >= MAX_OPEN || freeLen[d] <= GC_RESERVE) {
+    const reserved = delayed && !gc && freeLen[d] <= GC_RESERVE
+    if (spec.place === 'label') {
+      // HBFlex §5.4: with no block for this interval, open a free block for
+      // it "or use a block with the closest label". A write shares the
+      // closest label's open block once the domain has MAX_OPEN open, or when
+      // the free blocks left are the GC reserve, instead of closing a block
+      // half written (a half-written closed block is GC's cheapest victim,
+      // and recycling it over and over wears a few blocks out fast). GC
+      // copies share whenever any block is open, so a copy never needs more
+      // free blocks than the reserve holds.
+      if (m.size >= MAX_OPEN || reserved || (gc && m.size > 0)) {
         let best = -1
         let gap = Infinity
         for (const [k, sb] of m) {
-          if (k !== GC_LABEL && Math.abs(k - lab) < gap) {
-            gap = Math.abs(k - lab)
+          if (Math.abs(k - key) < gap) {
+            gap = Math.abs(k - key)
             best = sb
           }
         }
-        if (best >= 0 || freeLen[d] <= GC_RESERVE) return best
+        if (best >= 0 || reserved) return best
       }
-    } else if (m.size >= MAX_OPEN) {
-      let oldest = Infinity
-      for (const k of m.keys()) if (k !== GC_LABEL && k < oldest) oldest = k
-      if (oldest !== Infinity) closeSb(m.get(oldest)!, now)
-    }
+    } else if (reserved) return -1
     const sb = takeFree(d)
     if (sb < 0) return -1
     state[sb] = SbState.Open
-    m.set(lab, sb)
+    openKey[sb] = key
+    m.set(key, sb)
     mark(sb)
     return sb
   }
@@ -367,13 +401,13 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   const reclaiming = new Uint8Array(domains)
 
   /** Append pages for a request in one domain. Returns pages that did not fit. */
-  function program(req: number, d: number, lab: number, pages: number, now: number, gc: boolean): number {
+  function program(req: number, d: number, key: number, pages: number, now: number, gc: boolean): number {
     let left = pages
     while (left > 0) {
-      let sb = openFor(d, lab, now, gc)
-      if (sb < 0 && policy === 'hbflex' && !reclaiming[d]) {
+      let sb = openFor(d, key, gc)
+      if (sb < 0 && delayed && !reclaiming[d]) {
         reclaimDomain(d, now, true)
-        sb = openFor(d, lab, now, gc)
+        sb = openFor(d, key, gc)
       }
       if (sb < 0) break
       const take = Math.min(left, PAGES_PER_SB - written[sb])
@@ -408,18 +442,31 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     return best
   }
 
-  /** Pages a GC copy could land on in domain `d` right now: free superblocks and the open GC tail. */
+  /**
+   * Pages a GC copy could land on in domain `d` right now: free superblocks,
+   * and the open tails copies may use (every open block under label
+   * placement, whose copies share; the log's own open block otherwise).
+   */
   function gcRoom(d: number): number {
-    const lab = policy === 'hbflex' ? GC_LABEL : 0
-    const cur = open[d].get(lab)
-    return freeLen[d] * PAGES_PER_SB + (cur !== undefined ? PAGES_PER_SB - written[cur] : 0)
+    let tails = 0
+    if (spec.place === 'label') for (const sb of open[d].values()) tails += PAGES_PER_SB - written[sb]
+    else if (spec.place === 'shared') {
+      const cur = open[d].get(gcKey)
+      if (cur !== undefined) tails = PAGES_PER_SB - written[cur]
+    }
+    return freeLen[d] * PAGES_PER_SB + tails
+  }
+
+  /** Pages a copy out of domain `d` could land on: its own room, then the domain with the most free blocks. */
+  function copyRoom(d: number): number {
+    const alt = mostFree(d)
+    return gcRoom(d) + (alt >= 0 ? gcRoom(alt) : 0)
   }
 
   /** Copy every valid page out of `sb` (same domain where possible), then erase it. */
   function collect(sb: number, now: number): void {
     const d = Math.floor(sb / BLOCKS)
     if (state[sb] === SbState.Open) closeSb(sb, now)
-    const lab = policy === 'hbflex' ? GC_LABEL : 0
     // Detach every run first: no copy may land back in this block.
     const reqs: number[] = []
     const pages: number[] = []
@@ -434,15 +481,34 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
       r = n
     }
     for (let i = 0; i < reqs.length; i++) {
-      let left = program(reqs[i], d, lab, pages[i], now, true)
+      // a copy keeps its request's label or session; a shared log's copies go to its GC stream
+      const key = spec.place === 'shared' ? gcKey : (reqKey.get(reqs[i]) ?? 0)
+      let left = program(reqs[i], d, key, pages[i], now, true)
       if (left > 0) {
         const alt = mostFree(d)
-        if (alt >= 0) left = program(reqs[i], alt, lab, left, now, true)
+        if (alt >= 0) left = program(reqs[i], alt, key, left, now, true)
       }
       // callers check room first; this would be a modelling error, not a policy outcome
       if (left > 0) throw new Error(`GC copy of ${left} pages found no room`)
     }
     eraseSb(sb)
+  }
+
+  /**
+   * The least-valid closed superblock of domain `d` (greedy), if it is at
+   * least a quarter stale and its pages fit in `room`; -1 otherwise.
+   */
+  function pickVictim(d: number, room: number): number {
+    let pick = -1
+    let best = Math.min(VICTIM_MAX_VALID, room) + 1
+    for (let b = weightRows; b < BLOCKS; b++) {
+      const sb = d * BLOCKS + b
+      if (state[sb] === SbState.Closed && valid[sb] < best) {
+        pick = sb
+        best = valid[sb]
+      }
+    }
+    return pick
   }
 
   function reclaimDomain(d: number, now: number, urgent: boolean): number {
@@ -456,7 +522,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
       let n = 0
       let copies = 0
       while (freeLen[d] < stopAt) {
-        // entirely invalid closed superblocks first, oldest first
+        // entirely invalid closed superblocks first, oldest first: nothing to copy
         let pick = -1
         let pickT = Infinity
         for (let b = weightRows; b < BLOCKS; b++) {
@@ -469,17 +535,10 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
         if (pick >= 0) {
           eraseSb(pick)
         } else {
-          // otherwise the least-valid closed superblock: copying it out still
-          // frees space as long as some of its pages are stale
-          let best: number = PAGES_PER_SB
-          for (let b = weightRows; b < BLOCKS; b++) {
-            const sb = d * BLOCKS + b
-            if (state[sb] === SbState.Closed && valid[sb] < best) {
-              pick = sb
-              best = valid[sb]
-            }
-          }
-          if (pick < 0 || valid[pick] > VICTIM_MAX_VALID || valid[pick] > gcRoom(d)) break
+          // otherwise copy one out: that still frees space as long as some of
+          // its pages are stale
+          pick = pickVictim(d, gcRoom(d))
+          if (pick < 0) break
           collect(pick, now)
           // bound the work of one call; the next pass carries on
           if (++copies >= 64) break
@@ -493,44 +552,61 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   }
 
   /* ---- public ------------------------------------------------------------------ */
-  function write(req: number, d: number, lab: number, pages: number, now: number): number {
-    const useLabel = policy === 'hbflex' ? lab : 0
-    let left = program(req, d, useLabel, pages, now, false)
+  function write(req: number, d: number, label: number, pages: number, now: number, session = req): number {
+    const key = spec.place === 'label' ? label : spec.place === 'session' ? session : 0
+    reqKey.set(req, key)
+    let left = program(req, d, key, pages, now, false)
     if (left > 0) {
       const alt = mostFree(d)
-      if (alt >= 0) left = program(req, alt, useLabel, left, now, false)
+      if (alt >= 0) left = program(req, alt, key, left, now, false)
     }
     stats.refusedPages += left
     return left
   }
 
-  function invalidate(req: number, now: number): void {
+  const touchedMark = new Uint8Array(N)
+
+  function invalidate(reqs: readonly number[], now: number): void {
     const touched: number[] = []
-    let r = reqHead.get(req) ?? -1
-    while (r >= 0) {
-      const n = nextR[r]
-      const sb = runSb[r]
-      valid[sb] -= runPages[r]
-      stats.validPages -= runPages[r]
-      touched.push(sb)
-      mark(sb)
-      unlink(r)
-      r = n
-    }
-    if (policy === 'arrival') {
-      for (const sb of touched) {
-        if (state[sb] === SbState.Free) continue
-        if (valid[sb] === 0) {
-          if (state[sb] === SbState.Open) closeSb(sb, now)
-          eraseSb(sb)
-        } else if (valid[sb] <= gcRoom(Math.floor(sb / BLOCKS)) || mostFree(-1) >= 0) collect(sb, now)
-        // else: no room to copy into yet; the block stays and is reclaimed when it empties
+    for (const req of reqs) {
+      let r = reqHead.get(req) ?? -1
+      while (r >= 0) {
+        const n = nextR[r]
+        const sb = runSb[r]
+        valid[sb] -= runPages[r]
+        stats.validPages -= runPages[r]
+        if (!touchedMark[sb]) {
+          touchedMark[sb] = 1
+          touched.push(sb)
+        }
+        mark(sb)
+        unlink(r)
+        r = n
       }
+      reqKey.delete(req)
+    }
+    for (const sb of touched) touchedMark[sb] = 0
+    if (delayed) return
+    // Immediate reclaim. Erase what is empty now, then copy out the rest,
+    // open blocks first so no copy lands in a block about to be collected.
+    const partial: number[] = []
+    for (const sb of touched) {
+      if (valid[sb] > 0) partial.push(sb)
+      else {
+        if (state[sb] === SbState.Open) closeSb(sb, now)
+        eraseSb(sb)
+      }
+    }
+    partial.sort((a, b) => (state[a] === SbState.Open ? 0 : 1) - (state[b] === SbState.Open ? 0 : 1))
+    for (const sb of partial) {
+      if (state[sb] === SbState.Free || state[sb] === SbState.Weights) continue
+      if (valid[sb] <= copyRoom(Math.floor(sb / BLOCKS))) collect(sb, now)
+      // else: no room to copy into yet; the block stays and is reclaimed when it empties
     }
   }
 
   function reclaim(now: number): number {
-    if (policy !== 'hbflex') return 0
+    if (!delayed) return 0
     let n = 0
     for (let d = 0; d < domains; d++) n += reclaimDomain(d, now, false)
     return n
@@ -557,11 +633,20 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
         free++
         if (written[sb] !== 0) throw new Error(`sb ${sb}: free but written`)
       }
+      if (state[sb] === SbState.Open && open[Math.floor(sb / BLOCKS)].get(openKey[sb]) !== sb) throw new Error(`sb ${sb}: open but not filed`)
       v += valid[sb]
       w += written[sb]
     }
     let queued = 0
-    for (let d = 0; d < domains; d++) queued += freeLen[d]
+    for (let d = 0; d < domains; d++) {
+      queued += freeLen[d]
+      const base = d * BLOCKS
+      for (let i = 0; i < freeLen[d]; i++) {
+        const b = freeQ[base + ((freeHead[d] + i) % BLOCKS)]
+        if (state[base + b] !== SbState.Free) throw new Error(`domain ${d}: block ${b} queued but not free`)
+      }
+      for (const sb of open[d].values()) if (state[sb] !== SbState.Open) throw new Error(`sb ${sb}: filed open but not open`)
+    }
     if (queued !== free) throw new Error(`free queue ${queued} != free blocks ${free}`)
     if (v !== stats.validPages) throw new Error(`validPages ${stats.validPages} != ${v}`)
     if (w !== stats.writtenPages) throw new Error(`writtenPages ${stats.writtenPages} != ${w}`)
@@ -569,6 +654,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
 
   return {
     policy,
+    spec,
     width,
     domains,
     stripeBytes,

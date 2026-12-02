@@ -118,12 +118,26 @@ function tile(key: string): Tile {
 
 function select<T extends string | number>(
   label: string,
-  options: { value: T; label: string }[],
+  options: { value: T; label: string; group?: string }[],
   get: () => T,
   set: (v: T) => void,
 ): { root: HTMLElement; sync(): void } {
   const s = el('select', { 'aria-label': label })
-  for (const o of options) s.append(el('option', { value: String(o.value) }, o.label))
+  // consecutive options with the same group share an <optgroup>
+  let group: HTMLOptGroupElement | null = null
+  for (const o of options) {
+    const opt = el('option', { value: String(o.value) }, o.label)
+    if (o.group === undefined) {
+      group = null
+      s.append(opt)
+    } else {
+      if (!group || group.label !== o.group) {
+        group = el('optgroup', { label: o.group })
+        s.append(group)
+      }
+      group.append(opt)
+    }
+  }
   s.addEventListener('change', () => {
     const o = options.find((x) => String(x.value) === s.value)
     if (o) set(o.value)
@@ -186,7 +200,7 @@ export function createSimPanel(
     cur.workload = v
     apply()
   })
-  const fPolicy = select(t('f.blocks'), (Object.keys(POLICIES) as PolicyId[]).map((p) => ({ value: p, label: t(`pol.${p}.short`) })), () => cur.policy, (v) => {
+  const fPolicy = select(t('f.blocks'), (Object.keys(POLICIES) as PolicyId[]).map((p) => ({ value: p, label: t(`pol.${p}.short`), group: t(POLICIES[p].group) })), () => cur.policy, (v) => {
     cur.policy = v
     apply()
   })
@@ -204,7 +218,18 @@ export function createSimPanel(
     loadVal.textContent = `${Number(loadIn.value).toFixed(2)}×`
   })
   const workNote = el('p', { class: 'note' })
+  const policySpec = el('dl', { class: 'spec', 'aria-label': t('spec.aria') })
   const policyNote = el('p', { class: 'note' })
+  function renderSpec(id: PolicyId): void {
+    const sp = POLICIES[id]
+    const rows: [string, string][] = [
+      [t('spec.place'), t(`place.${sp.place}`)],
+      [t('spec.reclaim'), t(`reclaim.${sp.reclaim}`)],
+    ]
+    // with immediate reclaim there is no victim to choose: eviction names the blocks
+    if (sp.reclaim === 'delayed') rows.push([t('spec.victim'), t('victim.greedy')])
+    policySpec.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
+  }
   const loadNote = el('p', { class: 'note' })
   const skip = el('button', { type: 'button', class: 'btn btn--small', title: t('sc.skip.title') }, t('sc.skip'))
   skip.addEventListener('click', (e) => {
@@ -223,6 +248,7 @@ export function createSimPanel(
     fWork.root,
     workNote,
     fPolicy.root,
+    policySpec,
     policyNote,
     fWidth.root,
     el('label', { class: 'row' }, el('span', { class: 'row__lab' }, t('f.load')), loadIn, loadVal),
@@ -248,8 +274,9 @@ export function createSimPanel(
   const grid = (...ts: Tile[]) => el('div', { class: 'tiles' }, ...ts.map((x) => x.root))
   const capValid = el('i', {})
   const capInvalid = el('i', {})
+  const capOpen = el('i', {})
   const capFree = el('i', {})
-  const capLine = el('p', { class: 'cap__line' })
+  const capLine = el('p', { class: 'cap__line', title: t('cap.title') })
   const capTotal = el('span', { class: 'sec__aside' })
   const viewState = el('button', { type: 'button', class: 'seg__b' }, t('seg.state'))
   const viewWear = el('button', { type: 'button', class: 'seg__b' }, t('seg.wear'))
@@ -290,7 +317,7 @@ export function createSimPanel(
     el('h4', { class: 'sec' }, t('sec.traffic')),
     grid(tl.reads, tl.writes, tl.gc, tl.erases),
     el('h4', { class: 'sec sec--split' }, el('span', {}, t('sec.capacity')), capTotal),
-    el('div', { class: 'cap' }, capValid, capInvalid, capFree),
+    el('div', { class: 'cap', title: t('cap.title') }, capValid, capInvalid, capOpen, capFree),
     capLine,
     el('h4', { class: 'sec' }, t('sec.endurance')),
     grid(tl.waf, tl.turn, tl.wear, tl.life),
@@ -313,6 +340,7 @@ export function createSimPanel(
     for (const { dot, key } of dots) dot.style.background = cssHex(P[key])
     capValid.style.background = cssHex(P.kv)
     capInvalid.style.background = cssHex(P.invalid)
+    capOpen.style.background = cssHex(P.kvTail)
     capFree.style.background = cssHex(P.free)
   }
   repaint()
@@ -328,6 +356,7 @@ export function createSimPanel(
       fWidth.sync()
       loadIn.value = String(cur.loadScale)
       loadVal.textContent = `${cur.loadScale.toFixed(2)}×`
+      renderSpec(cur.policy)
       policyNote.textContent = t(`pol.${cur.policy}.detail`)
       workNote.textContent = t(`wl.${cur.workload}.desc`)
     },
@@ -366,10 +395,12 @@ export function createSimPanel(
       const inv = c.reclaimable
       capValid.style.width = `${(c.valid * 100).toFixed(1)}%`
       capInvalid.style.width = `${(inv * 100).toFixed(1)}%`
+      capOpen.style.width = `${(c.open * 100).toFixed(1)}%`
       capFree.style.width = `${(c.free * 100).toFixed(1)}%`
       capLine.textContent = t('cap.line', {
         v: (c.valid * 100).toFixed(0),
         i: (inv * 100).toFixed(0),
+        o: (c.open * 100).toFixed(0),
         f: (c.free * 100).toFixed(0),
       })
       capTotal.textContent = `${((sim.store.kvPages * sim.store.stripeBytes) / 2 ** 40).toFixed(2)} TiB`

@@ -29,7 +29,10 @@ describe('translations', () => {
     }
     // keys built from ids at run time
     for (const id of Object.keys(TRACES)) used.add(`wl.${id}.name`).add(`wl.${id}.desc`)
-    for (const id of Object.keys(POLICIES)) used.add(`pol.${id}.short`).add(`pol.${id}.detail`)
+    for (const [id, sp] of Object.entries(POLICIES)) {
+      used.add(`pol.${id}.short`).add(`pol.${id}.detail`)
+      used.add(`place.${sp.place}`).add(`reclaim.${sp.reclaim}`).add(sp.group)
+    }
     for (const v of SPEEDS) used.add(`speed.${v}`).add(`speed.${v}.title`)
     for (const k of ['phy', 'ctrl', 'sram', 'landing', 'debug']) used.add(`comp.${k}.name`).add(`comp.${k}.role`)
     for (const s of ['west', 'east']) used.add(`side.${s}`)
