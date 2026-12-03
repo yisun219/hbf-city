@@ -25,8 +25,10 @@ export interface Activity {
   erase: Float32Array
   /** compute share of the last iteration, 0..1 */
   compute: number
-  /** mean read utilisation over all dies, 0..1 */
+  /** mean read utilisation over the HBF dies, 0..1 */
   readMean: number
+  /** HBM traffic over its bandwidth, 0..1 (hybrid package) */
+  hbm: number
   update(sim: Sim, simDt: number, wallDt: number): void
   reset(): void
   /** after a jump in simulated time: forget the counters so the jump does not read as a burst */
@@ -53,6 +55,7 @@ export function createActivity(): Activity {
     erase,
     compute: 0,
     readMean: 0,
+    hbm: 0,
     update(sim, simDt, wallDt) {
       const k = 1 - Math.exp(-wallDt * 4)
       const store = sim.store
@@ -88,6 +91,8 @@ export function createActivity(): Activity {
         }
         const it = sim.lastIter
         act.compute += ((it.t > 0 ? it.compute / it.t : 0) - act.compute) * k
+        const hb = sim.hbm()
+        act.hbm += ((hb.bps > 0 ? Math.sqrt(Math.min(1, sim.metrics.hbmBps / hb.bps)) : 0) - act.hbm) * k
       } else {
         for (let i = 0; i < N; i++) {
           read[i] *= 1 - k
@@ -95,10 +100,13 @@ export function createActivity(): Activity {
           erase[i] *= 1 - k
         }
         act.compute *= 1 - k
+        act.hbm *= 1 - k
       }
+      // the HBF dies come first; a hybrid package has fewer
+      const live = sim.store.domains * sim.store.width
       let sum = 0
-      for (let i = 0; i < N; i++) sum += read[i]
-      act.readMean = sum / N
+      for (let i = 0; i < live; i++) sum += read[i]
+      act.readMean = sum / live
       for (let i = 0; i < N; i++) {
         data[i * 4] = Math.round(read[i] * 255)
         data[i * 4 + 1] = Math.round(program[i] * 255)
@@ -126,6 +134,7 @@ export function createActivity(): Activity {
       lastErase.fill(0)
       act.compute = 0
       act.readMean = 0
+      act.hbm = 0
     },
   }
   return act

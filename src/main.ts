@@ -16,8 +16,8 @@ import { createRenderer } from './engine/renderer'
 import { MODELS } from './sim/models'
 import type { ModelId } from './sim/models'
 import { SERIES, SERIES_UNITS } from './sim/history'
-import { createSim, suggestedLoad } from './sim/sim'
-import type { FollowInfo, Sim } from './sim/sim'
+import { DEFAULT_SIM, HBM_ROLES, createSim, suggestedLoad } from './sim/sim'
+import type { FollowInfo, HbmRole, Sim } from './sim/sim'
 import { BLOCKS, POLICIES, SbState, WIDTHS, domainDies } from './sim/store'
 import type { InterleaveWidth, PolicyId } from './sim/store'
 import { TRACES } from './sim/workload'
@@ -38,6 +38,7 @@ import { createStacks } from './world/hbf-stack'
 import { DEFAULT_VERTICAL_SCALE, FEATURED_STACK, LIFT_BASE, STACK, STACK_SITES, VIEW } from './world/layout'
 import { createOccupancyAtlas } from './world/occupancy'
 import { createPackage } from './world/package'
+import { HBM_SITE, createHbmStack } from './world/hbm-stack'
 import { createSimView } from './world/sim-view'
 import type { BlockView } from './world/sim-view'
 import { createSky } from './world/sky'
@@ -147,6 +148,7 @@ async function boot(): Promise<void> {
     showBulkSilicon: true,
     labels: params.get('labels') !== '0',
     focusStack: FEATURED_STACK,
+    memory: params.get('memory') === 'hbm1' ? 'hbm1' : 'hbf',
   }
   const pStack = params.has('stack') ? Number(params.get('stack')) : NaN
   if (Number.isInteger(pStack) && pStack >= 0 && pStack < N) state.focusStack = pStack
@@ -203,6 +205,7 @@ async function boot(): Promise<void> {
 
   await progress(76, t('boot.stacks'))
   const stacks = add(createStacks(ctx, occupancy, activity))
+  const hbmStack = add(createHbmStack(ctx))
 
   /* ---- simulator ------------------------------------------------------------- */
   await progress(84, t('boot.sim'))
@@ -215,6 +218,8 @@ async function boot(): Promise<void> {
     policy: pick('policy', policyIds, 'hbflex'),
     width: pick<InterleaveWidth>('width', WIDTHS, 1),
     loadScale: params.has('load') ? clamp(Number(params.get('load')) || 1, 0.25, 1.5) : 1,
+    memory: state.memory,
+    hbmRole: pick<HbmRole>('hbm', HBM_ROLES, 'decode'),
   }
   let speed = params.has('speed') ? Number(params.get('speed')) || 600 : 600
   if (!(SPEEDS as readonly number[]).includes(speed)) speed = 600
@@ -227,8 +232,8 @@ async function boot(): Promise<void> {
   let simB: Sim | null = compare ? makeSim(scenario, compare) : null
 
   function makeSim(s: Scenario, policy: PolicyId = s.policy): Sim {
-    load = Math.min(1.5, suggestedLoad(s.model, s.workload, s.width) * s.loadScale)
-    return createSim({ model: s.model, workload: s.workload, policy, width: s.width, load, seed: 7 })
+    load = Math.min(1.5, suggestedLoad(s.model, s.workload, s.width, DEFAULT_SIM.maxBatch, s.memory) * s.loadScale)
+    return createSim({ model: s.model, workload: s.workload, policy, width: s.width, load, seed: 7, memory: s.memory, hbmRole: s.hbmRole })
   }
 
   themed((mode, palette) => {
@@ -461,6 +466,7 @@ async function boot(): Promise<void> {
   /** Live block statistics of one die (its interleave domain) or a whole stack. */
   function blockStats(def: ComponentDef): HTMLElement | null {
     if (def.stack === undefined || (def.doc !== 'coreDie' && def.doc !== 'stack')) return null
+    if (def.stack >= sim.store.domains / (HBF.diesPerStack / sim.store.width)) return null
     const store = sim.store
     const w = store.width
     const perStack = HBF.diesPerStack / w
@@ -528,6 +534,10 @@ async function boot(): Promise<void> {
 
   /* ---- actions shared by the UI and the tour -------------------------------------- */
   function focusStack(s: number): void {
+    if (s === HBM_SITE && state.memory === 'hbm1') {
+      bus.emit('focus', { id: `hbm.${HBM_SITE}` })
+      return
+    }
     state.focusStack = s
     bus.emit('focus', { id: `stack.${s}` })
     hud.sync()
@@ -548,6 +558,14 @@ async function boot(): Promise<void> {
 
   function setScenario(s: Scenario): void {
     scenario = s
+    if (state.memory !== s.memory) {
+      state.memory = s.memory
+      // the last site changes hands: close it and leave anything selected there
+      state.explodeTarget[HBM_SITE] = 0
+      state.liftedDieTarget[HBM_SITE] = -1
+      if (selected && (selected.startsWith(`stack.${HBM_SITE}`) || selected.startsWith('hbm.'))) select(null)
+      if (state.focusStack === HBM_SITE) state.focusStack = FEATURED_STACK
+    }
     sim = makeSim(s)
     if (compare === s.policy) compare = null
     simB = compare ? makeSim(s, compare) : null
@@ -940,6 +958,8 @@ async function boot(): Promise<void> {
     if (now - lastPanel > 200) {
       lastPanel = now
       refreshFollow()
+      const hb = sim.hbm()
+      hbmStack.setFill(hb.used, hb.budget)
       panel.update(sim, playing, speed, load, simView.wearRange, { cmp: simB, cmpBehind: simB !== null && simB.now < sim.now - cmpTolerance(), follow })
       // the selected die's statistics and the block under a resting cursor are live too
       if (now - lastLive > 1000) {

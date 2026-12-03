@@ -475,6 +475,47 @@ export const STRINGS: Record<string, [string, string]> = {
   'toast.noSession': ['No session holds KV yet', '还没有会话在闪存里存 KV'],
   'tip.mine': ['Followed session: {m} of its {v} valid pages', '跟踪的会话：占其中 {v} 个有效页里的 {m} 页'],
 
+  /* ---- package configuration and HBM ---- */
+  'f.memory': ['Package', '封装'],
+  'mem.hbf': ['6 HBF (HBFlex)', '6 个 HBF（HBFlex）'],
+  'mem.hbm1': ['1 HBM + 5 HBF (FlashAccel)', '1 HBM + 5 HBF（FlashAccel）'],
+  'mem.hbf.note': [
+    'All memory is flash: weights and KV share the six HBF stacks, with base-die SRAM in front (HBFlex).',
+    '全部是闪存：权重和 KV 共用六个 HBF 堆叠，前面有 base die 的 SRAM（HBFlex）。',
+  ],
+  'mem.hbm1.note': [
+    'FlashAccel’s CLI configuration: stack 5 becomes an HBM3e stack ({g} GB, 0.8 TB/s, as on an H200), so the flash shrinks by a sixth. At most {kv} GB of the HBM holds KV, the share DASH keeps (§VI-F); the rest is for activations.',
+    'FlashAccel 的 CLI 配置：堆叠 5 换成一个 HBM3e 堆叠（{g} GB、0.8 TB/s，与 H200 的一样），闪存少了六分之一。HBM 里最多 {kv} GB 放 KV，比例取自 DASH（§VI-F），其余留给激活值。',
+  ],
+  'f.hbmRole': ['HBM holds', 'HBM 放什么'],
+  'role.scratch': ['Activations only', '只放中间数据'],
+  'role.decode': ['DASH: decode KV', 'DASH：解码 KV'],
+  'role.writeback': ['Write-back buffer', '按用户攒块再写'],
+  'role.scratch.detail': [
+    'All KV goes to flash; the HBM holds activations and other intermediate data, as in Son et al.’s HBF configuration (one HBM stack, the rest HBF), which keeps them off flash because they would multiply its writes.',
+    'KV 全部写进闪存；HBM 只放激活值等中间数据，同 Son 等人的 HBF 配置（一个 HBM 堆叠，其余是 HBF）：中间数据要是写进闪存，写入量会成倍增加。',
+  ],
+  'role.decode.detail': [
+    'DASH (§V-A): prefill KV is written straight to flash; decode KV collects in HBM, and once HBM holds its KV budget the oldest decode KV is spilled to flash a whole stripe at a time. Evicting a session frees its HBM KV without writing it.',
+    'DASH（§V-A）：prefill 的 KV 直接写进闪存；解码 KV 先放在 HBM，HBM 里的 KV 到上限后，把最旧的解码 KV 按整条 stripe 刷到闪存。淘汰会话时，它在 HBM 里的 KV 直接丢掉，不用写。',
+  ],
+  'role.writeback.detail': [
+    'Park et al.’s buffered write-back (IEEE CAL 2026): each session’s new KV, prefill and decode, collects in HBM and is written to flash a whole erase block at a time. With one HBM stack the buffers outgrow the budget; the oldest then spill their whole stripes early (this simulator’s rule).',
+    'Park 等人的缓冲回写（IEEE CAL 2026）：每个会话新产生的 KV（prefill 和解码）先在 HBM 里攒着，攒满一个擦除块再整块写进闪存。只有一个 HBM 堆叠时，缓冲区总量会超过上限，这时最旧的缓冲区提前按整条 stripe 刷出（这条规则是本仿真定的）。',
+  ],
+  'hbm.title': ['KV in HBM against its KV budget, and KV moved from HBM to flash, about a 5-minute average', 'HBM 中的 KV 与其上限，以及从 HBM 刷到闪存的 KV（约 5 分钟平均）'],
+  'hbm.line': ['HBM: {u} of {b} GB KV · to flash {s}', 'HBM：KV {u} / {b} GB · 刷到闪存 {s}'],
+  'hbm.lineScratch': ['HBM: activations only, no KV', 'HBM：只放中间数据，不放 KV'],
+  'hbm.readout': ['KV {u} GB', 'KV {u} GB'],
+  'comp.hbm.name': ['HBM stack {s}', 'HBM 堆叠 {s}'],
+  'comp.hbm.role': ['HBM3e · {d} DRAM dies · {g} GB', 'HBM3e · {d} 层 DRAM die · {g} GB'],
+  'comp.hbmBus.name': ['HBM interface {s}', 'HBM 接口 {s}'],
+  'comp.hbmBus.role': ['1,024 bits in 16 channels · GPU to HBM stack {s}', '1024 位、16 个通道 · GPU 到 HBM 堆叠 {s}'],
+  'comp.hbmPhy.name': ['HBM PHY {s}', 'HBM PHY {s}'],
+  'comp.hbmPhy.role': ['the GPU end of HBM stack {s}’s interface', 'HBM 堆叠 {s} 接口在 GPU 一侧的 PHY'],
+  'comp.hbmMc.name': ['HBM controller {s}', 'HBM 控制器 {s}'],
+  'comp.hbmMc.role': ['drives HBM stack {s}’s 16 channels', '驱动 HBM 堆叠 {s} 的 16 个通道'],
+
   /* ---- tour ---- */
   'tour.prev': ['Back', '上一站'],
   'tour.next': ['Next', '下一站'],

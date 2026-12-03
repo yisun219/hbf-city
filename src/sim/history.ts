@@ -29,6 +29,8 @@ export const SERIES = [
   'turnovers',
   'wearMean',
   'wearMax',
+  'hbmKvBytes',
+  'spillBps',
 ] as const
 export type SeriesKey = (typeof SERIES)[number]
 
@@ -53,6 +55,8 @@ export const SERIES_UNITS: Record<SeriesKey, string> = {
   turnovers: 'x',
   wearMean: 'erases',
   wearMax: 'erases',
+  hbmKvBytes: 'B',
+  spillBps: 'B/s',
 }
 
 export const HISTORY_CAP = 720

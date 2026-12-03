@@ -7,6 +7,7 @@ import { makeRng } from '../core/util'
 import { BASE_PLAN, C4_UM, GPU_DIE, INTERPOSER, STACK, STACK_SITES, SUBSTRATE, stackV, umToY } from './layout'
 import { addFlowAttributes, createFlowMaterial } from './flow-material'
 import type { Activity } from './activity'
+import { HBM_SITE } from './hbm-stack'
 
 export interface PackageModule extends WorldModule {
   /** drive the UCIe pulses from per-die activity; call every frame */
@@ -287,10 +288,12 @@ export function createPackage(ctx: WorldContext): PackageModule {
   })
   for (const site of STACK_SITES) {
     const gpuEdge = site.side === 'west' ? -GPU_DIE.width / 2 : GPU_DIE.width / 2
+    // in a hybrid package the last site's lanes are the HBM's 1024-bit interface
+    const hbm = () => ctx.state.memory === 'hbm1' && site.index === HBM_SITE
     ctx.register({
       id: `package.ucie.${site.index}`,
-      name: () => t('comp.ucie.name', { s: site.index }),
-      role: () => t('comp.ucie.role', { s: site.index }),
+      name: () => (hbm() ? t('comp.hbmBus.name', { s: site.index }) : t('comp.ucie.name', { s: site.index })),
+      role: () => (hbm() ? t('comp.hbmBus.role', { s: site.index }) : t('comp.ucie.role', { s: site.index })),
       kind: 'link',
       district: 'package',
       object: lanes,
@@ -301,7 +304,9 @@ export function createPackage(ctx: WorldContext): PackageModule {
         _s.set(Math.max(gpuEdge, site.phyEdgeX) + 4, 2, site.z + STACK.width * 0.3),
       ),
       tier: 2,
-      doc: 'ucie',
+      get doc() {
+        return hbm() ? 'hbmBus' : 'ucie'
+      },
       color: 'link',
       stack: site.index,
       labelWhen: () => ctx.state.focusStack === site.index,
@@ -316,8 +321,10 @@ export function createPackage(ctx: WorldContext): PackageModule {
     },
     setActivity(act, wallDt) {
       laneMat.tick(wallDt)
-      // lane c of a stack is host channel c, which owns core die c
-      for (let i = 0; i < laneCount; i++) laneFlow.setX(i, Math.min(1, act.read[i] + act.program[i]))
+      // lane c of a stack is host channel c, which owns core die c; an HBM
+      // stack's lanes carry its own traffic
+      const hbmFrom = ctx.state.memory === 'hbm1' ? HBM_SITE * HBF.channelsPerStack : laneCount
+      for (let i = 0; i < laneCount; i++) laneFlow.setX(i, i >= hbmFrom ? act.hbm : Math.min(1, act.read[i] + act.program[i]))
       laneFlow.needsUpdate = true
     },
   }

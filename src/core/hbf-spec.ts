@@ -20,7 +20,7 @@
  *             scheduler/controller/SRAM)
  * ==========================================================================*/
 
-export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'HBFSUCKS' | 'DASH' | 'GH100' | 'BAILIAN'
+export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'HBFSUCKS' | 'DASH' | 'GH100' | 'BAILIAN' | 'JEDEC'
 
 export interface SourceRef {
   key: SourceKey
@@ -41,6 +41,7 @@ export const SOURCES: Record<SourceKey, SourceRef> = {
   HBFSUCKS: { key: 'HBFSUCKS', label: '"HBF Sucks!", arXiv 2608.11668', url: 'https://arxiv.org/abs/2608.11668' },
   DASH: { key: 'DASH', label: 'DASH, arXiv 2608.14333', url: 'https://arxiv.org/abs/2608.14333' },
   GH100: { key: 'GH100', label: 'NVIDIA H100 Tensor Core GPU Architecture whitepaper (GH100)' },
+  JEDEC: { key: 'JEDEC', label: 'JEDEC JESD238, High Bandwidth Memory (HBM3) DRAM' },
   BAILIAN: {
     key: 'BAILIAN',
     label: 'Wang et al., "KVCache Cache in the Wild" (Qwen-Bailian usage traces), arXiv 2506.02634',
@@ -85,6 +86,40 @@ export const HBF = {
   footprintMm: { width: 10.975, length: 16 },
   heightUm: 775,
 } as const
+
+/* ---------------------------------------------------------------------------
+ * HBM, for the hybrid package. FlashAccel's CLI configuration puts one HBM
+ * stack and five HBF stacks around the GPU (FlashAccel §7.1); its baseline,
+ * an H200, carries six HBM3e stacks with 141 GB at 4.8 TB/s, so one stack is
+ * about 24 GB at 0.8 TB/s.
+ * -------------------------------------------------------------------------*/
+
+export const HBM = {
+  /** H200: 141 GB in six HBM3e stacks (FlashAccel §7.1), 24 GB stacks of eight 24 Gb dies */
+  stackBytes: 24e9,
+  /** H200: 4.8 TB/s over six stacks (FlashAccel §7.1) */
+  stackBps: 0.8e12,
+  /** HBM3e 24 GB stacks are eight dies of 24 Gb on a base die */
+  dies: 8,
+  /** JEDEC HBM3 (JESD238): 720 µm stack height */
+  heightUm: 720,
+  /**
+   * Share of the HBM a hybrid design may fill with KV: DASH keeps at most
+   * 24.46 GB of decode KV in its two 24 GB HBM stacks (§VI-F), about half; the
+   * rest holds activations and replicated attention weights.
+   */
+  kvShare: 24.46 / 48,
+} as const
+
+export type MemoryId = 'hbf' | 'hbm1'
+
+/** Package configurations: which of the six stack sites hold HBF and which HBM. */
+export const MEMORY: Record<MemoryId, { hbfStacks: number; hbmStacks: number }> = {
+  /** HBFlex: six HBF stacks, no HBM */
+  hbf: { hbfStacks: 6, hbmStacks: 0 },
+  /** FlashAccel's CLI: five HBF stacks and one HBM stack, on the last site */
+  hbm1: { hbfStacks: 5, hbmStacks: 1 },
+}
 
 /** OCP Table 2: UCIe host interface. */
 export const UCIE = {

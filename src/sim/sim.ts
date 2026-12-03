@@ -1,4 +1,5 @@
-import { GPU_COMPUTE, HBF } from '../core/hbf-spec'
+import { GPU_COMPUTE, HBF, HBM, MEMORY } from '../core/hbf-spec'
+import type { MemoryId } from '../core/hbf-spec'
 import { MODELS, activeBytesPerToken, weightBytesTouched } from './models'
 import type { ModelId, ModelProfile } from './models'
 import { createHistory } from './history'
@@ -31,7 +32,24 @@ import type { SessionPlan, TraceStats, WorkloadId } from './workload'
  * resolution coarsens but every byte written and erased is still counted.
  * While the batch has room, a step never runs past the next arrival, so
  * time to first token does not depend on playback speed.
+ *
+ * A hybrid package (one HBM stack, five HBF stacks) gives the HBM one of
+ * three roles for KV:
+ *   scratch    activations and other intermediate data only; all KV in HBF
+ *              (Son et al.'s HBF configuration; FlashAccel's CLI)
+ *   decode     DASH §V-A: prefill KV goes straight to HBF; decode KV collects
+ *              in HBM, and once HBM holds its KV budget the oldest decode KV
+ *              is spilled to HBF a whole stripe at a time (§VI-F)
+ *   writeback  Park et al.'s buffered write-back: each session's new KV, from
+ *              prefill and decode, collects in HBM and is written to HBF one
+ *              erase block at a time; over budget, the oldest buffers spill
+ *              their whole stripes early (that rule is this simulator's)
+ * KV in HBM is read from HBM, in parallel with the flash; an iteration also
+ * waits for the HBM traffic. Evicting a session frees its HBM KV unwritten.
  * ==========================================================================*/
+
+export type HbmRole = 'scratch' | 'decode' | 'writeback'
+export const HBM_ROLES: readonly HbmRole[] = ['scratch', 'decode', 'writeback']
 
 export interface SimOptions {
   model: ModelId
@@ -44,6 +62,10 @@ export interface SimOptions {
   seed: number
   maxBatch: number
   prefillChunk: number
+  /** package: six HBF stacks, or one HBM and five HBF */
+  memory: MemoryId
+  /** what the HBM holds, in a hybrid package */
+  hbmRole: HbmRole
 }
 
 export const DEFAULT_SIM: SimOptions = {
@@ -55,6 +77,8 @@ export const DEFAULT_SIM: SimOptions = {
   seed: 7,
   maxBatch: 1024,
   prefillChunk: 2048,
+  memory: 'hbf',
+  hbmRole: 'decode',
 }
 
 /**
@@ -79,12 +103,13 @@ export function suggestedLoad(
   workload: WorkloadId,
   width: InterleaveWidth = DEFAULT_SIM.width,
   maxBatch = DEFAULT_SIM.maxBatch,
+  memory: MemoryId = DEFAULT_SIM.memory,
 ): number {
   const m = MODELS[modelId]
   const tr = TRACES[workload]
   const kv = m.kvBytesPerToken
   const chunk = DEFAULT_SIM.prefillChunk
-  const dies = HBF.stacksPerGpu * HBF.diesPerStack
+  const dies = MEMORY[memory].hbfStacks * HBF.diesPerStack
   const domains = dies / width
   const domRead = width * DIE_READ_BPS
   const domProgram = width * DIE_PROGRAM_BPS
@@ -194,6 +219,8 @@ interface Session {
   running: number
   /** times its KV was evicted */
   evictions: number
+  /** bytes of its KV held in HBM (hybrid package) */
+  hbm: number
 }
 
 const enum RState {
@@ -241,6 +268,10 @@ export interface SimMetrics {
   sramBytes: number
   /** iteration time spent waiting on the slowest die rather than compute */
   memoryBound: number
+  /** KV read from and written to HBM (hybrid package) */
+  hbmBps: number
+  /** KV moved from HBM to HBF */
+  spillBps: number
 }
 
 export interface WearStats {
@@ -285,6 +316,8 @@ export interface FollowInfo {
   kvPages: number
   /** KV still in base-die SRAM */
   sramBytes: number
+  /** KV held in HBM (hybrid package) */
+  hbmBytes: number
   evictions: number
   /** blocks holding its pages, most pages first */
   blocks: FollowBlock[]
@@ -322,6 +355,8 @@ export interface Sim {
   logicalBytes(): number
   /** the Live panel's metrics over time */
   readonly history: History
+  /** HBM in a hybrid package: KV held, the KV budget, bandwidth; all zero without HBM */
+  hbm(): { used: number; budget: number; bps: number; role: HbmRole }
   /** follow a session: `id`, or with no id the busiest running one other than the last few followed; returns its id */
   follow(id?: number): number | null
   unfollow(): void
@@ -332,7 +367,11 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   const o: SimOptions = { ...DEFAULT_SIM, ...opts }
   const model = MODELS[o.model]
   const trace = TRACES[o.workload]
-  const store = createStore(o.policy, model.weightBytes, o.width)
+  const mem = MEMORY[o.memory]
+  const store = createStore(o.policy, model.weightBytes, o.width, mem.hbfStacks)
+  const hbmBps = mem.hbmStacks * HBM.stackBps
+  const role: HbmRole = mem.hbmStacks > 0 ? o.hbmRole : 'scratch'
+  const hbmBudget = role === 'scratch' ? 0 : mem.hbmStacks * HBM.stackBytes * HBM.kvShare
   const domains = store.domains
   const stripe = store.stripeBytes
   const domReadBps = o.width * DIE_READ_BPS
@@ -383,6 +422,60 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     return sum / WEAR_TOP
   }
 
+  /* ---- HBM (hybrid package) ---------------------------------------------- */
+  let hbmUsed = 0
+  /** sessions holding KV in HBM, oldest first (a Set keeps insertion order) */
+  const hbmQueue = new Set<Session>()
+  /** HBM-to-HBF stripes written per domain since the last drain, for the program backlog */
+  const spillDom = new Float64Array(store.domains)
+  let spilledBytes = 0
+  const blockBytesSb = store.pagesPerSuperblock * stripe
+
+  /** Write up to `pages` whole stripes of a session's HBM KV to HBF; returns the stripes written. */
+  function spill(s: Session, pages: number): number {
+    if (pages <= 0 || s.reqs.length === 0) return 0
+    // its pages are filed under the latest request, so evicting the session invalidates them
+    const req = s.reqs[s.reqs.length - 1]
+    const left = store.write(req, s.domain, s.label, pages, now, s.id)
+    const done = pages - left
+    const bytes = Math.min(s.hbm, done * stripe)
+    s.hbm -= bytes
+    hbmUsed -= bytes
+    spilledBytes += done * stripe
+    spillDom[s.domain] += done * stripe
+    if (s.hbm < 1) {
+      hbmUsed -= s.hbm
+      s.hbm = 0
+      hbmQueue.delete(s)
+    }
+    return done
+  }
+
+  /** Put KV bytes of `s` in HBM; write-back flushes every whole erase block at once. */
+  function toHbm(s: Session, bytes: number): void {
+    s.hbm += bytes
+    hbmUsed += bytes
+    if (!hbmQueue.has(s)) hbmQueue.add(s)
+    if (role === 'writeback') {
+      while (s.hbm >= blockBytesSb) {
+        if (spill(s, store.pagesPerSuperblock) < store.pagesPerSuperblock) break
+      }
+    }
+  }
+
+  /** Over its KV budget, HBM spills the oldest sessions' whole stripes to HBF. */
+  function spillOver(): void {
+    if (hbmUsed <= hbmBudget) return
+    for (const s of hbmQueue) {
+      if (hbmUsed <= hbmBudget) break
+      const pages = Math.floor(s.hbm / stripe)
+      if (pages === 0) continue
+      // whole stripes, but no more than the overflow needs
+      const need = Math.ceil((hbmUsed - hbmBudget) / stripe)
+      if (spill(s, Math.min(pages, need)) === 0) break
+    }
+  }
+
   /** every session with turns left or KV resident; dropped when neither */
   const sessions = new Map<number, Session>()
   let followed: Session | null = null
@@ -417,6 +510,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     erasesPerSec: 0,
     sramBytes: 0,
     memoryBound: 0,
+    hbmBps: 0,
+    spillBps: 0,
   }
   const TAU = 20
   /** Exponential average; early on it spans the time elapsed, so it starts near the true mean. */
@@ -470,6 +565,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
         reqs: [],
         running: 0,
         evictions: 0,
+        hbm: 0,
       }
       sessions.set(s.id, s)
       domainCursor = (domainCursor + 1) % domains
@@ -555,6 +651,11 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       s.reqs.length = 0
       s.resident = false
       s.evictions++
+      if (s.hbm > 0) {
+        hbmUsed -= s.hbm
+        s.hbm = 0
+        hbmQueue.delete(s)
+      }
       lru.delete(id)
       if (s.next >= s.plan.turns.length) sessions.delete(id)
     }
@@ -566,11 +667,17 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     kvReadDom.fill(0)
     writeDom.fill(0)
     let decode = 0
+    /** KV bytes one iteration reads from and writes to HBM */
+    let hbmIo = 0
     for (const r of running) {
       if (r.state === RState.Decode) {
         decode++
-        kvReadDom[r.s.domain] += r.ctx * kv
-        writeDom[r.s.domain] += kv
+        // the newest part of the context may sit in HBM
+        const inHbm = Math.min(r.s.hbm, r.ctx * kv)
+        kvReadDom[r.s.domain] += r.ctx * kv - inHbm
+        hbmIo += inHbm
+        if (role === 'scratch') writeDom[r.s.domain] += kv
+        else hbmIo += kv
       }
     }
     // The prefill chunk is shared first-come among prefilling requests; each
@@ -581,8 +688,11 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       if (r.state !== RState.Prefill) continue
       const n = Math.min(o.prefillChunk - chunk, r.prefill)
       chunk += n
-      kvReadDom[r.s.domain] += r.ctx * kv
-      writeDom[r.s.domain] += n * kv
+      const inHbm = Math.min(r.s.hbm, r.ctx * kv)
+      kvReadDom[r.s.domain] += r.ctx * kv - inHbm
+      hbmIo += inHbm
+      if (role === 'writeback') hbmIo += n * kv
+      else writeDom[r.s.domain] += n * kv
     }
     const tokens = decode + chunk
     const wBytes = weightBytesTouched(model, tokens)
@@ -595,7 +705,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       kvBytes += kvReadDom[d]
     }
     const compute = (2 * activeBytes * tokens) / flopsPerSec
-    const t = Math.max(compute, slowest) + LAUNCH_S
+    const hbmTime = hbmBps > 0 ? hbmIo / hbmBps : 0
+    const t = Math.max(compute, slowest, hbmTime) + LAUNCH_S
     // domains drain their backlog in the time the iteration leaves them
     for (let d = 0; d < domains; d++) {
       const busy = (wPerDom + kvReadDom[d]) / domReadBps + writeDom[d] / domProgramBps
@@ -622,7 +733,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
         const n = Math.min(K, r.out)
         r.out -= n
         r.ctx += n
-        r.pend += n * kv
+        if (role === 'scratch') r.pend += n * kv
+        else toHbm(r.s, n * kv)
         logical += n * kv
         outTok += n
         flush(r, false)
@@ -637,7 +749,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       budget -= n
       r.prefill -= n
       r.ctx += n
-      r.pend += n * kv
+      if (role === 'writeback') toHbm(r.s, n * kv)
+      else r.pend += n * kv
       logical += n * kv
       preTok += n
       flush(r, false)
@@ -686,11 +799,16 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     // GC copies and erases occupy the dies they happen on.
     const gcBefore = store.stats.gcPages
     const erBefore = store.stats.erases
+    const spilledBefore = spilledBytes
+    spillOver()
     evict()
     store.reclaim(now)
     for (let d = 0; d < domains; d++) {
       const gcBytes = store.domGc[d] * stripe
-      backlog[d] += gcBytes / domReadBps + gcBytes / domProgramBps + store.domErase[d] * ERASE_S
+      // KV moved from HBM is programmed after the iteration's own work
+      backlog[d] += gcBytes / domReadBps + (gcBytes + spillDom[d]) / domProgramBps + store.domErase[d] * ERASE_S
+      domWrite[d] += spillDom[d]
+      spillDom[d] = 0
       // GC reads and programs occupy the dies too, so they show in their activity
       domRead[d] += gcBytes
       domWrite[d] += gcBytes
@@ -709,6 +827,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     metrics.gcBps = ema(metrics.gcBps, ((store.stats.gcPages - gcBefore) * stripe) / span, span, TAU_SLOW)
     metrics.erasesPerSec = ema(metrics.erasesPerSec, (store.stats.erases - erBefore) / span, span, TAU_SLOW)
     metrics.memoryBound = slowest > compute ? 1 : 0
+    metrics.hbmBps = ema(metrics.hbmBps, (K * hbmIo) / span, span)
+    metrics.spillBps = ema(metrics.spillBps, (spilledBytes - spilledBefore) / span, span, TAU_SLOW)
     lastIter.t = t
     lastIter.compute = compute
     lastIter.weightBytes = wBytes
@@ -771,6 +891,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       turnovers: (store.stats.hostPages + store.stats.gcPages) / store.kvPages,
       wearMean: store.stats.erases / Math.max(1, store.kvSuperblocks),
       wearMax: store.stats.maxErase,
+      hbmKvBytes: hbmUsed,
+      spillBps: metrics.spillBps,
     }
   }
 
@@ -850,6 +972,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       ctxTokens: status === 'evicted' ? 0 : ctx,
       kvPages,
       sramBytes,
+      hbmBytes: s.hbm,
       evictions: s.evictions,
       blocks,
     }
@@ -940,6 +1063,9 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       followed = null
     },
     followInfo,
+    hbm() {
+      return { used: hbmUsed, budget: hbmBudget, bps: hbmBps, role }
+    },
   }
 }
 

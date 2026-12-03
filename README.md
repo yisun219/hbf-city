@@ -93,6 +93,7 @@ URL parameters, for links and screenshots: `lang=en|zh`,
 `labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick`,
 `workload=toC|toB|coding|thinking`,
 `policy=arrival|hbflex-pack|hbflex|greedy|flashaccel`, `compare=<policy>`,
+`memory=hbf|hbm1`, `hbm=scratch|decode|writeback`,
 `width=1|4|16`,
 `load=<multiplier>`, `speed=<sim s per s>`, `play=0|1`,
 `skip=<hours to simulate before the first frame>`, `blocks=state|wear`,
@@ -141,6 +142,16 @@ garbage-collection work, added together because they share the same planes.
 | Writes | KV collects in base-die SRAM and is programmed a stripe at a time; one block number is used on all 32 planes of a die together, at one page number. A write the store cannot place yet stays in SRAM and is retried; no page is ever dropped | OCP §5.4, §5.7, §11.2.2 |
 | Eviction | Least-recently-used sessions are evicted when valid KV passes 90% of capacity, down to 85%, and a little at a time whenever a write finds no room anywhere (with blocks per session, capacity runs out in half-written blocks long before valid KV reaches 90%) | HBFlex §5.4 (90%); 85% and eviction on refused writes are this simulator's choice |
 | Policies | Five, each a placement (one shared log in arrival order, a block per lifetime label, or blocks of its own per session) and a reclaim timing (at eviction, copying other sessions' valid pages out first; or delayed until a domain is 95% written, then fully stale blocks first and the least-valid ones at least a quarter stale, with two blocks per domain kept for GC copies). **Baseline: arrival order**, shared and immediate, a stand-in for HBFlex's baseline (11.98× in its Fig. 19), which the paper does not define. **HBFlex: packing only**, labels and immediate, the middle step of that figure (1.24× there). **HBFlex: full scheme**, labels and delayed (1.04× there): blocks labelled by root-request start time (the 10-minute window is this simulator's choice), GC copies keep their label, and a session whose interval has no open block opens a free one, or shares the one with the closest label once the domain has eight open or is down to its GC reserve. **Log + greedy GC**, shared and delayed: a log-structured FTL with greedy GC, whose write amplification Hu et al. analyse (SYSTOR 2009). **FlashAccel: per session**, blocks of its own per session and immediate, so nothing is ever copied | HBFlex §5.4, §6.4; FlashAccel §6.1 (arXiv 2607.10186); Park et al., IEEE CAL 2026 |
+| Package | Six HBF stacks (HBFlex), or FlashAccel's CLI configuration: one HBM3e stack on the last site (24 GB, 0.8 TB/s, as on an H200) and five HBF stacks, so the flash shrinks by a sixth. At most 12.2 GB of the HBM holds KV, the share DASH keeps (24.46 of 48 GB); the HBM then holds activations only (Son et al.), decode KV that spills its oldest stripes to flash once full (DASH §V-A), or each session's new KV until it fills an erase block (Park et al.'s buffered write-back; over budget the oldest buffers spill early, this simulator's rule). KV in HBM is read from HBM in parallel with the flash; evicting a session frees it unwritten | FlashAccel §7.1; DASH §V-A, §VI-F; Son et al., IEEE CAL 2026; Park et al., IEEE CAL 2026 |
+
+
+With one HBM stack the KV budget fills within minutes at full load, so nearly
+every KV byte still reaches flash; the HBM saves only KV evicted before it is
+spilled (well under 1% on the traces here), while the flash loses a sixth of
+its capacity and bandwidth. HBM+HBF designs whose gains come from moving
+weights (HMA's expert migration, Mem-Village's layer streaming, H3's shared
+read-only context, the pooling paper's weights in HBM) or from cluster-level
+placement are not modelled.
 
 Nothing here does wear leveling: free blocks are taken in queue order.
 OCP §11.4 recommends enabling base-die or host-controlled wear leveling; the

@@ -26,6 +26,7 @@ function build() {
     showBulkSilicon: true,
     labels: true,
     focusStack: 3,
+    memory: 'hbf',
   } as unknown as SceneState
   const ctx: WorldContext = {
     scene: new THREE.Scene(),

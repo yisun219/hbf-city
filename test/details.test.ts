@@ -20,6 +20,7 @@ function ctxAt(verticalScale: number): WorldContext {
     showBulkSilicon: true,
     labels: true,
     focusStack: 3,
+    memory: 'hbf',
   } as unknown as SceneState
   return {
     scene: new THREE.Scene(),

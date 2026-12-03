@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { HBF, UCIE, channelOfDie } from '../core/hbf-spec'
+import { HBF, MEMORY, UCIE, channelOfDie } from '../core/hbf-spec'
 import { t } from '../core/i18n'
 import { signal, surface, type PaletteKey } from '../core/theme'
 import type { SceneState, WorldContext, WorldModule } from '../core/types'
@@ -243,10 +243,33 @@ export function createStacks(ctx: WorldContext, occupancy: OccupancyAtlas, activ
   /* ---- layout ----------------------------------------------------------- */
   const layers = STACK_SITES.map(() => createStackLayers())
   const lastKey = new Float64Array(N_STACKS * 4).fill(NaN)
+  let lastMemory = ctx.state.memory
   /** World-x offset of each stack's drawer die (the selected die, slid out). */
   const slideX = new Float64Array(N_STACKS)
 
+  /** HBF stacks drawn: a hybrid package has an HBM stack on the last site instead */
+  const hbfCount = (state: SceneState) => MEMORY[state.memory].hbfStacks
+  const _zero = new THREE.Matrix4().makeScale(0, 0, 0)
+  /** Collapse every instance of a stack that is not there, so it neither draws nor picks. */
+  function hideStack(s: number): void {
+    baseDies.setMatrixAt(s, _zero)
+    for (let d = 0; d < N_DIES; d++) {
+      coreDies.setMatrixAt(s * N_DIES + d, _zero)
+      bonds.setMatrixAt(s * N_DIES + d, _zero)
+    }
+    for (const [k, mesh] of Object.entries(blockMeshes) as [keyof typeof blocks, THREE.InstancedMesh][]) {
+      const per = blocks[k].length / N_STACKS
+      for (let j = 0; j < per; j++) mesh.setMatrixAt(s * per + j, _zero)
+    }
+    for (let i = s * 2 * SIG_COLS; i < (s + 1) * 2 * SIG_COLS; i++) sigTsv.setMatrixAt(i, _zero)
+    for (let i = s * 2 * PWR_COLS; i < (s + 1) * 2 * PWR_COLS; i++) pwrTsv.setMatrixAt(i, _zero)
+  }
+
   function layoutStack(s: number, state: SceneState): void {
+    if (s >= hbfCount(state)) {
+      hideStack(s)
+      return
+    }
     const site = STACK_SITES[s]
     const L = stackLayers(state.verticalScale, state.explode[s], state.liftedDie[s], state.lift[s], layers[s])
     const drawer = state.liftedDie[s] >= 0 ? state.liftedDie[s] : -1
@@ -313,7 +336,9 @@ export function createStacks(ctx: WorldContext, occupancy: OccupancyAtlas, activ
     const maxX = site.x + STACK.length / 2
     const minZ = site.z - STACK.width / 2
     const maxZ = site.z + STACK.width / 2
-    const focused = () => ctx.state.focusStack === s
+    /** an HBM stack takes the last site in a hybrid package */
+    const present = () => s < hbfCount(ctx.state)
+    const focused = () => present() && ctx.state.focusStack === s
     const opened = () => focused() && ctx.state.explode[s] > 0.25
     const baseShown = () => focused() && L.bondBottom[0] - L.baseTop > 40
 
@@ -327,6 +352,7 @@ export function createStacks(ctx: WorldContext, occupancy: OccupancyAtlas, activ
       instances: [],
       bounds: (out) => out.set(_p.set(minX, 0, minZ), _s.set(maxX, L.top, maxZ)),
       tier: 0,
+      labelWhen: present,
       doc: 'stack',
       color: 'kv',
       stack: s,
@@ -453,6 +479,11 @@ export function createStacks(ctx: WorldContext, occupancy: OccupancyAtlas, activ
   /* ---- per frame ---------------------------------------------------------- */
   function update(dt: number, state: SceneState): void {
     let any = false
+    if (state.memory !== lastMemory) {
+      // a stack site changed hands: lay every stack out again
+      lastMemory = state.memory
+      lastKey.fill(NaN)
+    }
     for (let s = 0; s < N_STACKS; s++) {
       // Explode follows its target.
       state.explode[s] = Math.abs(state.explodeTarget[s] - state.explode[s]) < 1e-3

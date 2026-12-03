@@ -1,6 +1,7 @@
 import {
   GPU,
   HBF,
+  HBM,
   UCIE,
   blockBytes,
   dieBytes,
@@ -546,6 +547,70 @@ function build(l: Lang): Record<string, ComponentDoc> {
       ],
       sections: [],
       sources: [{ key: 'OCP', where: L('§4.3, §4.5, Table 2', '§4.3、§4.5、表 2') }],
+    },
+    hbmStack: {
+      title: L('HBM stack', 'HBM 堆叠'),
+      subtitle: L('DRAM in a hybrid package', '混合封装里的 DRAM'),
+      tldr: L(
+        'In the hybrid package one of the six sites holds an HBM3e stack instead of HBF, as in FlashAccel’s CLI configuration (one HBM, five HBF). DRAM reads in nanoseconds and never wears out, but holds a fraction of what flash does. Its tint shows how much KV it holds right now.',
+        '混合封装里，六个位置中有一个放 HBM3e 堆叠而不是 HBF，同 FlashAccel 的 CLI 配置（一个 HBM、五个 HBF）。DRAM 读取是纳秒级，也不会磨损，但容量只有闪存的零头。它的颜色深浅表示此刻存了多少 KV。',
+      ),
+      facts: [
+        { label: L('Capacity', '容量'), value: `${HBM.stackBytes / 1e9} GB`, source: L('H200: 141 GB in six stacks (FlashAccel §7.1)', 'H200：六个堆叠共 141 GB（FlashAccel §7.1）') },
+        { label: L('Bandwidth', '带宽'), value: fmtRate(HBM.stackBps), source: L('H200: 4.8 TB/s over six stacks (FlashAccel §7.1)', 'H200：六个堆叠共 4.8 TB/s（FlashAccel §7.1）') },
+        { label: L('DRAM dies', 'DRAM die 数'), value: `${HBM.dies}`, source: L('HBM3e 24 GB: eight 24 Gb dies', 'HBM3e 24 GB：8 层 24 Gb die') },
+        { label: L('Height', '高度'), value: `${HBM.heightUm} µm`, source: 'JEDEC JESD238' },
+        { label: L('KV budget', 'KV 上限'), value: `${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(1)} GB`, source: L('DASH §VI-F: 24.46 GB of 48 GB', 'DASH §VI-F：48 GB 中的 24.46 GB') },
+        { label: L('Footprint', '尺寸'), value: '11 × 11 mm', source: estimate },
+      ],
+      sections: [
+        {
+          heading: L('What it holds', '放什么'),
+          body: L(
+            'The papers that pair HBM with HBF give it different jobs. Son et al. keep only intermediate data there, because writing it to flash would multiply flash writes. DASH collects decode KV there and spills the oldest to flash once the HBM is full. Park et al. buffer each user’s new KV there until it fills an erase block, then write the block whole. The scenario card picks one.',
+            '把 HBM 和 HBF 搭配使用的论文，给 HBM 分配的工作各不相同。Son 等人只在 HBM 里放中间数据，因为写进闪存会让闪存写入量成倍增加。DASH 把解码 KV 先放在 HBM，满了把最旧的刷到闪存。Park 等人把每个用户新产生的 KV 先攒在 HBM，攒满一个擦除块再整块写进闪存。场景卡里可以选其中一种。',
+          ),
+        },
+        {
+          heading: L('What one stack can do', '一个堆叠能做多少'),
+          body: L(
+            `About ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB of KV is little next to terabytes of flash: at full load the HBM fills within minutes, after which nearly every KV byte still reaches flash, only later. It saves writes only for KV evicted before it is spilled, and it costs a sixth of the flash, its capacity and its bandwidth.`,
+            `约 ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB 的 KV 空间，和几个 TB 的闪存比起来很小：满负载下几分钟就满了，之后几乎每个 KV 字节仍会写进闪存，只是晚一些。只有在刷出之前就被淘汰的 KV 才真正省下了写入；代价是少了六分之一的闪存容量和带宽。`,
+          ),
+        },
+      ],
+      caveats: [
+        L(
+          'Drawn as eight dies on a base die with 16 channels of 16 banks; the floor plan is schematic. KV is drawn as a uniform tint because HBM interleaves addresses over every channel and bank.',
+          '画成 base die 上叠 8 层 DRAM die、16 个通道各 16 个 bank，平面布局只是示意。KV 画成均匀的颜色，因为 HBM 会把地址交错分散到所有通道和 bank 上。',
+        ),
+        L(
+          'Only KV traffic is timed in HBM; activations are assumed to fit in the rest and are not simulated.',
+          'HBM 里只对 KV 流量计时；假定激活值放得下剩下的空间，不做仿真。',
+        ),
+      ],
+      sources: [
+        { key: 'FLASHACC', where: '§7.1' },
+        { key: 'DASH', where: L('§V-A, §VI-F', '§V-A、§VI-F') },
+        { key: 'JEDEC', where: L('stack height', '堆叠高度') },
+      ],
+    },
+    hbmBus: {
+      title: L('HBM interface', 'HBM 接口'),
+      subtitle: L('1,024 data bits over the interposer', '经中介层的 1024 位数据线'),
+      tldr: L(
+        'HBM talks to the GPU over a wide, slow parallel bus rather than UCIe: 1,024 data bits in 16 channels, routed through the silicon interposer. Pulses show its KV traffic.',
+        'HBM 和 GPU 之间不是 UCIe，而是又宽又慢的并行总线：1024 位数据线，分 16 个通道，走硅中介层。光点表示它上面的 KV 流量。',
+      ),
+      facts: [
+        { label: L('Channels', '通道数'), value: '16', source: 'JEDEC JESD238' },
+        { label: L('Bandwidth', '带宽'), value: fmtRate(HBM.stackBps), source: L('H200 per stack (FlashAccel §7.1)', 'H200 单堆叠（FlashAccel §7.1）') },
+      ],
+      sections: [],
+      sources: [
+        { key: 'JEDEC', where: L('interface width and channels', '接口位宽与通道') },
+        { key: 'FLASHACC', where: '§7.1' },
+      ],
     },
   }
 }

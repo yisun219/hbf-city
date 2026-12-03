@@ -1,3 +1,4 @@
+import type { MemoryId } from './hbf-spec'
 import type { PaletteKey } from './theme'
 import type * as THREE from 'three'
 
@@ -42,6 +43,8 @@ export interface SceneState {
   labels: boolean
   /** Currently selected stack index for stack-scoped controls. */
   focusStack: number
+  /** Package configuration: six HBF stacks, or one HBM and five HBF (the HBM on the last site). */
+  memory: MemoryId
 }
 
 /* ---------------------------------------------------------------------------

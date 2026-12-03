@@ -197,13 +197,15 @@ export interface Store {
   check(): void
 }
 
-export function createStore(policy: PolicyId, weightBytes: number, width: InterleaveWidth = 4): Store {
+export function createStore(policy: PolicyId, weightBytes: number, width: InterleaveWidth = 4, hbfStacks: number = HBF.stacksPerGpu): Store {
+  /** dies of the HBF stacks; a hybrid package has fewer, on the first sites */
+  const dies = hbfStacks * HBF.diesPerStack
   const spec = POLICIES[policy]
   const delayed = spec.reclaim === 'delayed'
   /** open-block key of a shared log's GC copies (see the header) */
   const gcKey = delayed ? GC_KEY : 0
 
-  const domains = DIES / width
+  const domains = dies / width
   const N = domains * BLOCKS
   const stripeBytes = width * DIE_STRIPE_BYTES
   const state = new Uint8Array(N)
@@ -214,7 +216,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   /** placement key an open superblock is filed under */
   const openKey = new Float64Array(N)
 
-  const weightRows = Math.min(BLOCKS - 8, Math.ceil(weightBytes / (DIES * DIE_ROW_BYTES)))
+  const weightRows = Math.min(BLOCKS - 8, Math.ceil(weightBytes / (dies * DIE_ROW_BYTES)))
   const kvPerDomain = BLOCKS - weightRows
   const kvSuperblocks = domains * kvPerDomain
   const kvPages = kvSuperblocks * PAGES_PER_SB

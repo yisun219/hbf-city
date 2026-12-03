@@ -100,7 +100,7 @@ describe('following a session', () => {
 })
 
 describe('share link', () => {
-  const scenario = { model: 'hunyuan3', workload: 'coding', policy: 'greedy', width: 4, loadScale: 0.75 } as const
+  const scenario = { model: 'hunyuan3', workload: 'coding', policy: 'greedy', width: 4, loadScale: 0.75, memory: 'hbm1', hbmRole: 'writeback' } as const
 
   it('carries the scenario, comparison, view and time, in whole minutes', () => {
     const u = new URL(
@@ -126,6 +126,8 @@ describe('share link', () => {
       workload: 'coding',
       policy: 'greedy',
       width: '4',
+      memory: 'hbm1',
+      hbm: 'writeback',
       load: '0.75',
       compare: 'arrival',
       speed: '3600',
@@ -136,15 +138,66 @@ describe('share link', () => {
   })
 
   it('caps the replay and leaves defaults out', () => {
-    const p = new URL(shareUrl('https://example.org/', { lang: 'en', theme: 'night', scenario: { ...scenario, loadScale: 1 }, compare: null, blocks: 'state', speed: 600, now: 500 * 3600, selected: null })).searchParams
+    const p = new URL(shareUrl('https://example.org/', { lang: 'en', theme: 'night', scenario: { ...scenario, loadScale: 1, memory: 'hbf' }, compare: null, blocks: 'state', speed: 600, now: 500 * 3600, selected: null })).searchParams
     expect(p.get('skip')).toBe(String(MAX_SKIP_HOURS))
     expect(p.has('load')).toBe(false)
     expect(p.has('compare')).toBe(false)
     expect(p.has('blocks')).toBe(false)
+    expect(p.has('memory')).toBe(false)
+    expect(p.has('hbm')).toBe(false)
     const q = new URLSearchParams('compare=hbflex&load=0.5&lang=en')
-    writeScenario(q, { ...scenario, loadScale: 1 }, null)
+    writeScenario(q, { ...scenario, loadScale: 1, memory: 'hbf' }, null)
     expect(q.has('compare')).toBe(false)
     expect(q.has('load')).toBe(false)
     expect(q.get('lang')).toBe('en')
+  })
+})
+
+describe('hybrid package: one HBM stack and five HBF stacks', () => {
+  const base = { model: 'qwen3-235b', workload: 'toC', policy: 'hbflex', memory: 'hbm1' } as const
+  const load = suggestedLoad('qwen3-235b', 'toC', 1, 1024, 'hbm1')
+
+  it('lays KV over the five HBF stacks only', () => {
+    const sim = createSim({ ...base, hbmRole: 'scratch', load })
+    expect(sim.store.domains).toBe(5 * 16)
+    expect(sim.hbm().budget).toBe(0)
+    sim.run(3600)
+    expect(sim.hbm().used).toBe(0)
+    sim.store.check()
+  })
+
+  for (const hbmRole of ['decode', 'writeback'] as const) {
+    it(`keeps HBM within its KV budget and every KV byte accounted for (${hbmRole})`, () => {
+      const sim = createSim({ ...base, hbmRole, load })
+      // before the cache first fills nothing is evicted: flash + HBM + SRAM hold every byte produced
+      sim.run(1800)
+      const h = sim.hbm()
+      expect(h.used).toBeGreaterThan(0)
+      expect(h.used).toBeLessThanOrEqual(h.budget + sim.store.stripeBytes * 64)
+      const flash = sim.store.stats.hostPages * sim.store.stripeBytes
+      const held = flash + h.used + sim.metrics.sramBytes
+      expect(held).toBeGreaterThanOrEqual(sim.logicalBytes() * 0.999)
+      // padding is at most a stripe per request
+      expect(held / sim.logicalBytes()).toBeLessThan(1.02)
+      sim.run(6 * 3600)
+      expect(sim.hbm().used).toBeLessThanOrEqual(sim.hbm().budget + sim.store.stripeBytes * 64)
+      expect(sim.metrics.dropped).toBe(0)
+      sim.store.check()
+    })
+  }
+
+  it('write-back fills whole blocks: with blocks per session, flushed blocks are written to the end', () => {
+    const sim = createSim({ ...base, policy: 'flashaccel', hbmRole: 'writeback', load: load * 0.3 })
+    sim.run(1200)
+    const st = sim.store
+    let full = 0
+    let closed = 0
+    for (let sb = 0; sb < st.superblocks; sb++) {
+      if (st.state[sb] !== SbState.Closed) continue
+      closed++
+      if (st.written[sb] === st.pagesPerSuperblock) full++
+    }
+    expect(closed).toBeGreaterThan(0)
+    expect(full / closed).toBeGreaterThan(0.95)
   })
 })

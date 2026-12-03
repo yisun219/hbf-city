@@ -1,4 +1,5 @@
-import { HBF, stackBytes } from '../core/hbf-spec'
+import { HBF, HBM, MEMORY, stackBytes } from '../core/hbf-spec'
+import type { MemoryId } from '../core/hbf-spec'
 import { lang, t } from '../core/i18n'
 import { cssHex, P } from '../core/theme'
 import type { Palette } from '../core/theme'
@@ -7,7 +8,8 @@ import type { ModelId } from '../sim/models'
 import type { History, SeriesKey } from '../sim/history'
 import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, domainDies } from '../sim/store'
 import type { InterleaveWidth, PolicyId } from '../sim/store'
-import type { FollowInfo, Sim } from '../sim/sim'
+import { HBM_ROLES } from '../sim/sim'
+import type { FollowInfo, HbmRole, Sim } from '../sim/sim'
 import { TRACES } from '../sim/workload'
 import type { WorkloadId } from '../sim/workload'
 import type { BlockView } from '../world/sim-view'
@@ -33,6 +35,10 @@ export interface Scenario {
   width: InterleaveWidth
   /** multiplier on the suggested share of the trace */
   loadScale: number
+  /** six HBF stacks, or one HBM and five HBF */
+  memory: MemoryId
+  /** what the HBM holds in a hybrid package */
+  hbmRole: HbmRole
 }
 
 export const SPEEDS = [1, 60, 600, 3600, 21600] as const
@@ -315,6 +321,16 @@ export function createSimPanel(
     cur.policy = v
     apply()
   })
+  const fMemory = select(t('f.memory'), (Object.keys(MEMORY) as MemoryId[]).map((m) => ({ value: m, label: t(`mem.${m}`) })), () => cur.memory, (v) => {
+    cur.memory = v
+    apply()
+  })
+  const fRole = select(t('f.hbmRole'), HBM_ROLES.map((r) => ({ value: r, label: t(`role.${r}`) })), () => cur.hbmRole, (v) => {
+    cur.hbmRole = v
+    apply()
+  })
+  const memNote = el('p', { class: 'note' })
+  const roleNote = el('p', { class: 'note' })
   const fWidth = select(t('f.interleave'), WIDTHS.map((w) => ({ value: w, label: w === 1 ? t('width.one') : t('width.n', { n: w }) })), () => cur.width, (v) => {
     cur.width = v as InterleaveWidth
     apply()
@@ -360,6 +376,10 @@ export function createSimPanel(
     modelNote,
     fWork.root,
     workNote,
+    fMemory.root,
+    memNote,
+    fRole.root,
+    roleNote,
     fPolicy.root,
     policySpec,
     policyNote,
@@ -644,6 +664,7 @@ export function createSimPanel(
   const capOpen = el('i', {})
   const capFree = el('i', {})
   const capLine = el('p', { class: 'cap__line', title: t('cap.title') })
+  const hbmLine = el('p', { class: 'cap__line cap__hbm', title: t('hbm.title') })
   const capTotal = el('span', { class: 'sec__aside' })
   // KV capacity over the run: the four shares stacked, bottom to top as in the bar, left to right
   const capHist = svgEl('svg', { class: 'caphist', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', role: 'img' })
@@ -729,6 +750,7 @@ export function createSimPanel(
     el('h4', { class: 'sec sec--split' }, el('span', {}, t('sec.capacity')), capTotal),
     el('div', { class: 'cap', title: t('cap.title') }, capValid, capInvalid, capOpen, capFree),
     capLine,
+    hbmLine,
     capHist,
     el('h4', { class: 'sec' }, t('sec.endurance')),
     grid(tl.waf, tl.turn, tl.wear, tl.life),
@@ -772,6 +794,14 @@ export function createSimPanel(
       fWork.sync()
       fPolicy.sync()
       fWidth.sync()
+      fMemory.sync()
+      fRole.sync()
+      const hybrid = MEMORY[cur.memory].hbmStacks > 0
+      fRole.root.hidden = !hybrid
+      roleNote.hidden = !hybrid
+      memNote.textContent = t(`mem.${cur.memory}.note`, { g: HBM.stackBytes / 1e9, kv: ((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(1) })
+      roleNote.textContent = t(`role.${cur.hbmRole}.detail`)
+      hbmLine.hidden = !hybrid
       loadIn.value = String(cur.loadScale)
       loadVal.textContent = `${cur.loadScale.toFixed(2)}×`
       renderSpec(cur.policy)
@@ -832,6 +862,14 @@ export function createSimPanel(
         f: (c.free * 100).toFixed(0),
       })
       capTotal.textContent = `${((sim.store.kvPages * sim.store.stripeBytes) / 2 ** 40).toFixed(2)} TiB`
+      const hb = sim.hbm()
+      if (hb.bps > 0) {
+        const [spV, spU] = rate(x.spillBps)
+        hbmLine.textContent =
+          hb.role === 'scratch'
+            ? t('hbm.lineScratch')
+            : t('hbm.line', { u: (hb.used / 1e9).toFixed(1), b: (hb.budget / 1e9).toFixed(1), s: `${spV} ${spU}` })
+      }
 
       const now = performance.now()
       if (now - lastWear > 400) {

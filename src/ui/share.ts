@@ -35,6 +35,13 @@ export function writeScenario(params: URLSearchParams, s: Scenario, compare: Pol
   params.set('workload', s.workload)
   params.set('policy', s.policy)
   params.set('width', String(s.width))
+  if (s.memory !== 'hbf') {
+    params.set('memory', s.memory)
+    params.set('hbm', s.hbmRole)
+  } else {
+    params.delete('memory')
+    params.delete('hbm')
+  }
   if (Math.abs(s.loadScale - 1) > 1e-9) params.set('load', String(Math.round(s.loadScale * 100) / 100))
   else params.delete('load')
   if (compare) params.set('compare', compare)

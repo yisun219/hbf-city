@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { GPU, HBF, UCIE } from '../core/hbf-spec'
+import { HBM_SITE } from './hbm-stack'
 import { t } from '../core/i18n'
 import { lineMat, signal, surface, themed } from '../core/theme'
 import type { SceneState, WorldContext, WorldModule } from '../core/types'
@@ -307,10 +308,11 @@ export function createGpu(ctx: WorldContext): GpuModule {
     const edge = site.side === 'west' ? -HX : HX
     const inward = site.side === 'west' ? 1 : -1
     const xb = edge + inward * (GPU_PLAN.phyDepth + GPU_PLAN.mcDepth)
+    const hbm = () => ctx.state.memory === 'hbm1' && site.index === HBM_SITE
     ctx.register({
       id: `gpu.phy.${site.index}`,
-      name: () => t('comp.gpuPhy.name', { s: site.index }),
-      role: () => t('comp.gpuPhy.role', { s: site.index }),
+      name: () => (hbm() ? t('comp.hbmPhy.name', { s: site.index }) : t('comp.gpuPhy.name', { s: site.index })),
+      role: () => (hbm() ? t('comp.hbmPhy.role', { s: site.index }) : t('comp.gpuPhy.role', { s: site.index })),
       kind: 'link',
       district: 'gpu',
       object: phy,
@@ -321,15 +323,17 @@ export function createGpu(ctx: WorldContext): GpuModule {
         Math.max(edge, edge + inward * GPU_PLAN.phyDepth), ACTIVE + 4, stackV(site, BASE_PLAN.phySpanV[1]),
       ),
       tier: 2,
-      doc: 'gpuPhy',
+      get doc() {
+        return hbm() ? 'hbmBus' : 'gpuPhy'
+      },
       color: 'link',
       stack: site.index,
       labelWhen: () => ctx.state.focusStack === site.index,
     })
     ctx.register({
       id: `gpu.mc.${site.index}`,
-      name: () => t('comp.mc.name', { s: site.index }),
-      role: () => t('comp.mc.role', { s: site.index }),
+      name: () => (hbm() ? t('comp.hbmMc.name', { s: site.index }) : t('comp.mc.name', { s: site.index })),
+      role: () => (hbm() ? t('comp.hbmMc.role', { s: site.index }) : t('comp.mc.role', { s: site.index })),
       kind: 'circuit',
       district: 'gpu',
       object: mc,
