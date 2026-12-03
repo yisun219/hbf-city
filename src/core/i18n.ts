@@ -168,6 +168,14 @@ export const STRINGS: Record<string, [string, string]> = {
   'sc.restart': ['Restart', '重新开始'],
   'sc.restart.title': ['Restart from an empty KV cache', '清空 KV 缓存，从头开始'],
   'f.model': ['Model', '模型'],
+  'model.moe': [
+    '{t} B parameters, {a} B used per token ({k} of {e} experts per MoE layer) · KV {kv} KiB per token · weights fill {w}% of the flash',
+    '{t} B 参数，每个 token 用到 {a} B（每个 MoE 层 {e} 个专家里选 {k} 个）· 每个 token 的 KV {kv} KiB · 权重占闪存的 {w}%',
+  ],
+  'model.dense': [
+    '{t} B parameters, dense: each iteration reads all {a} B, and each token computes with all of it · KV {kv} KiB per token · weights fill {w}% of the flash',
+    '{t} B 参数，稠密模型：每次迭代读一遍全部 {a} B，每个 token 都要用全部参数计算 · 每个 token 的 KV {kv} KiB · 权重占闪存的 {w}%',
+  ],
   'f.workload': ['Workload', '业务'],
   'f.blocks': ['Allocation', '分配策略'],
   'f.interleave': ['Interleave', '交织'],

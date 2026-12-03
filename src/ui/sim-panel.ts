@@ -1,8 +1,8 @@
-import { HBF } from '../core/hbf-spec'
+import { HBF, stackBytes } from '../core/hbf-spec'
 import { lang, t } from '../core/i18n'
 import { cssHex, P } from '../core/theme'
 import type { Palette } from '../core/theme'
-import { MODELS } from '../sim/models'
+import { MODELS, activeBytesPerToken } from '../sim/models'
 import type { ModelId } from '../sim/models'
 import type { History, SeriesKey } from '../sim/history'
 import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, domainDies } from '../sim/store'
@@ -329,6 +329,7 @@ export function createSimPanel(
     loadVal.textContent = `${Number(loadIn.value).toFixed(2)}×`
   })
   const workNote = el('p', { class: 'note' })
+  const modelNote = el('p', { class: 'note' })
   const policySpec = el('dl', { class: 'spec', 'aria-label': t('spec.aria') })
   const policyNote = el('p', { class: 'note' })
   function renderSpec(id: PolicyId): void {
@@ -356,6 +357,7 @@ export function createSimPanel(
   sc.tools.append(skip, reset)
   sc.body.append(
     fModel.root,
+    modelNote,
     fWork.root,
     workNote,
     fPolicy.root,
@@ -775,6 +777,16 @@ export function createSimPanel(
       renderSpec(cur.policy)
       policyNote.textContent = t(`pol.${cur.policy}.detail`)
       workNote.textContent = t(`wl.${cur.workload}.desc`)
+      const m = MODELS[cur.model]
+      const vars = {
+        t: (m.weightBytes / 1e9).toFixed(0),
+        a: (activeBytesPerToken(m) / 1e9).toFixed(1),
+        kv: (m.kvBytesPerToken / 1024).toFixed(0),
+        e: m.routedExperts,
+        k: m.expertsPerToken,
+        w: ((100 * m.weightBytes) / (HBF.stacksPerGpu * stackBytes())).toFixed(0),
+      }
+      modelNote.textContent = m.routedExperts > 0 ? t('model.moe', vars) : t('model.dense', vars)
     },
     update(sim, playing, speed, load, wearRange, extra) {
       play.textContent = playing ? '❚❚' : '▶'

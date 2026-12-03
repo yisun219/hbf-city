@@ -20,12 +20,26 @@ describe('model profiles rebuilt from public configs', () => {
     // Hunyuan3 has no published total here: pin the rebuild from its config
     expect(MODELS.hunyuan3.weightBytes / B).toBeCloseTo(295, 0)
     expect(activeBytesPerToken(MODELS.hunyuan3) / B).toBeCloseTo(20.1, 1)
+    // Kimi K2: 1.04 T total, 32 B active (norms and routers left out here)
+    expect(MODELS['kimi-k2'].weightBytes / 1.04e12).toBeGreaterThan(0.98)
+    expect(MODELS['kimi-k2'].weightBytes / 1.04e12).toBeLessThan(1)
+    expect(activeBytesPerToken(MODELS['kimi-k2']) / B).toBeCloseTo(32, -0.5)
+    // Llama 3.1 405B is dense: every token uses every weight
+    expect(MODELS['llama3-405b'].weightBytes / B).toBeCloseTo(405, -0.5)
+    expect(activeBytesPerToken(MODELS['llama3-405b'])).toBeCloseTo(MODELS['llama3-405b'].weightBytes - 128256 * 16384, -3)
+    expect(weightBytesTouched(MODELS['llama3-405b'], 1000)).toBe(weightBytesTouched(MODELS['llama3-405b'], 1))
+    // Llama 4 Maverick: 400 B total; 17 B active counts the input embedding, which a token only looks up
+    expect(MODELS['llama4-maverick'].weightBytes / B).toBeCloseTo(400, -0.5)
+    expect((activeBytesPerToken(MODELS['llama4-maverick']) + 202048 * 5120) / B).toBeCloseTo(17, -0.5)
   })
 
   it('give 8-bit KV bytes per token from the attention layout', () => {
     expect(MODELS['deepseek-v3'].kvBytesPerToken).toBe(35136)
     expect(MODELS['qwen3-235b'].kvBytesPerToken).toBe(96256)
     expect(MODELS.hunyuan3.kvBytesPerToken).toBe(163840)
+    expect(MODELS['kimi-k2'].kvBytesPerToken).toBe(35136)
+    expect(MODELS['llama3-405b'].kvBytesPerToken).toBe(258048)
+    expect(MODELS['llama4-maverick'].kvBytesPerToken).toBe(98304)
   })
 
   it('put about 20 %, 7 % and 9 % of the device in weights', () => {
@@ -361,7 +375,7 @@ describe('wear-out projection', () => {
 describe('suggested load', () => {
   // The load the scenario card calls "what one GPU sustains" must be sustained
   // for every model and workload, through the cache filling and turning over.
-  for (const model of ['deepseek-v3', 'qwen3-235b', 'hunyuan3'] as const) {
+  for (const model of Object.keys(MODELS) as (keyof typeof MODELS)[]) {
     it(`is sustained by ${model} on every workload for eight hours`, () => {
       for (const w of ['toC', 'toB', 'coding', 'thinking'] as const) {
         const load = suggestedLoad(model, w)

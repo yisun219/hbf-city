@@ -53,7 +53,8 @@ import { createSky } from './world/sky'
  * URL parameters (for review and screenshots):
  *   lang=en|zh   theme=day|night   view=home|overview|stack   stack=0..5
  *   open=0..1    die=0..15   scale=1..12   labels=0|1   select=<id>  focus=<id>
- *   model=deepseek-v3|qwen3-235b|hunyuan3   workload=toC|toB|coding|thinking
+ *   model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick
+ *   workload=toC|toB|coding|thinking
  *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel   width=1|4|16
  *   compare=<a second policy, run on the same requests>
  *   load=<x suggested>   speed=<sim s per s>

@@ -4,11 +4,15 @@
  * Weights and KV cache take one byte per element (8-bit, as HBFlex assumes),
  * with no scale factors. Parameter counts are rebuilt from the config fields
  * (attention projections, dense and expert FFNs, embeddings and LM head;
- * norms and routers are ignored, < 0.1 %). Tests pin DeepSeek-V3 and Qwen3 to
- * their published sizes and Hunyuan3 to its rebuilt 295 B total, 20.1 B active.
+ * norms and routers are ignored, < 0.1 %). Tests pin DeepSeek-V3, Qwen3, Kimi
+ * K2, Llama 3.1 405B and Llama 4 Maverick to their published sizes and
+ * Hunyuan3 to its rebuilt 295 B total, 20.1 B active. The models are the ones
+ * the HBF papers evaluate: DeepSeek-V3 and Qwen3-235B (HBFlex, FlashAccel),
+ * Kimi K2 (DASH, "HBF Sucks"), Llama 3.1 405B (H3, FlashAccel, Son et al.),
+ * Llama 4 Maverick (DASH, Son et al., the endurance study).
  * ==========================================================================*/
 
-export type ModelId = 'deepseek-v3' | 'qwen3-235b' | 'hunyuan3'
+export type ModelId = 'deepseek-v3' | 'qwen3-235b' | 'hunyuan3' | 'kimi-k2' | 'llama3-405b' | 'llama4-maverick'
 
 export interface ModelProfile {
   id: ModelId
@@ -117,15 +121,72 @@ const HUNYUAN3 = build('hunyuan3', 'Hunyuan3', 'Tencent Hy3 (hy_v3) config.json,
   kvElementsPerTokenPerLayer: 2 * 8 * 128,
 })
 
+/* Kimi K2: DeepSeek-V3's MLA layout with 64 query heads, 384 routed experts,
+ * first layer dense. 1.04 T parameters, 32 B active. */
+const KIMI_K2 = build('kimi-k2', 'Kimi K2', 'moonshotai/Kimi-K2-Instruct config.json', {
+  hidden: 7168,
+  layers: 61,
+  denseLayers: 1,
+  denseIntermediate: 18432,
+  moeIntermediate: 2048,
+  routedExperts: 384,
+  sharedExperts: 1,
+  expertsPerToken: 8,
+  vocab: 163840,
+  attentionParams: 7168 * 1536 + 1536 * 64 * 192 + 7168 * 576 + 512 * 64 * 256 + 64 * 128 * 7168,
+  kvElementsPerTokenPerLayer: 512 + 64,
+})
+
+/* Llama 3.1 405B: dense, GQA with 128 query heads, 8 KV heads, head dim 128.
+ * Every token reads every weight. */
+const LLAMA3_405B = build('llama3-405b', 'Llama 3.1 405B', 'meta-llama/Llama-3.1-405B config.json', {
+  hidden: 16384,
+  layers: 126,
+  denseLayers: 126,
+  denseIntermediate: 53248,
+  moeIntermediate: 0,
+  routedExperts: 0,
+  sharedExperts: 0,
+  expertsPerToken: 0,
+  vocab: 128256,
+  attentionParams: 16384 * 128 * 128 + 2 * 16384 * 8 * 128 + 128 * 128 * 16384,
+  kvElementsPerTokenPerLayer: 2 * 8 * 128,
+})
+
+/* Llama 4 Maverick (text model): GQA with 40 query heads, 8 KV heads; MoE in
+ * every other layer (128 routed experts, one shared, top-1), dense FFNs of
+ * 16,384 in the rest. 400 B parameters, 17 B active. Three layers in four use
+ * chunked attention over 8,192-token chunks; the KV here counts every layer
+ * for every token, which overstates the KV of contexts longer than a chunk
+ * (most requests in the traces are shorter). */
+const LLAMA4_MAVERICK = build('llama4-maverick', 'Llama 4 Maverick', 'meta-llama/Llama-4-Maverick-17B-128E config.json (text_config)', {
+  hidden: 5120,
+  layers: 48,
+  denseLayers: 24,
+  denseIntermediate: 16384,
+  moeIntermediate: 8192,
+  routedExperts: 128,
+  sharedExperts: 1,
+  expertsPerToken: 1,
+  vocab: 202048,
+  attentionParams: 5120 * 40 * 128 + 2 * 5120 * 8 * 128 + 40 * 128 * 5120,
+  kvElementsPerTokenPerLayer: 2 * 8 * 128,
+})
+
 export const MODELS: Record<ModelId, ModelProfile> = {
   'deepseek-v3': DEEPSEEK_V3,
   'qwen3-235b': QWEN3_235B,
   hunyuan3: HUNYUAN3,
+  'kimi-k2': KIMI_K2,
+  'llama3-405b': LLAMA3_405B,
+  'llama4-maverick': LLAMA4_MAVERICK,
 }
 
 /** Bytes a forward pass over `tokens` routed tokens reads from the weights. */
 export function weightBytesTouched(m: ModelProfile, tokens: number): number {
   if (tokens <= 0) return 0
+  // a dense model reads every weight for any batch
+  if (m.routedExperts === 0) return m.alwaysActiveBytes
   // Expected distinct experts per layer when each token picks k of E uniformly.
   const pMiss = Math.pow(1 - m.expertsPerToken / m.routedExperts, tokens)
   const experts = m.routedExperts * (1 - pMiss)

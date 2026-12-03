@@ -90,7 +90,7 @@ Every push to `main` rebuilds the site with GitHub Actions
 URL parameters, for links and screenshots: `lang=en|zh`,
 `theme=light|dark`, `view=overview|stack`, `stack=0..5`, `open=0..1`,
 `die=0..15`, `select=<component id>`, `focus=<component id>`, `scale=1..12`,
-`labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3`,
+`labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick`,
 `workload=toC|toB|coding|thinking`,
 `policy=arrival|hbflex-pack|hbflex|greedy|flashaccel`, `compare=<policy>`,
 `width=1|4|16`,
@@ -135,7 +135,7 @@ garbage-collection work, added together because they share the same planes.
 
 | Piece | What it does | Source |
 |---|---|---|
-| Models | DeepSeek-V3, Qwen3-235B-A22B, Hunyuan3; 8-bit weights and KV (one byte per element, as HBFlex assumes) rebuilt from their public configs (35,136 / 96,256 / 163,840 KV bytes per token) | Hugging Face configs |
+| Models | DeepSeek-V3, Qwen3-235B-A22B, Hunyuan3, Kimi K2, Llama 3.1 405B (dense) and Llama 4 Maverick, the models the HBF papers evaluate; 8-bit weights and KV (one byte per element, as HBFlex assumes) rebuilt from their public configs (35,136 / 96,256 / 163,840 / 35,136 / 258,048 / 98,304 KV bytes per token). Llama 4's chunked attention is not modelled: its KV counts every layer for every token | Hugging Face configs |
 | Workload | Synthetic sessions from statistics computed from four 2-hour production traces: To-C chat, To-B API, Coding, Thinking | Qwen-Bailian traces (Wang et al., arXiv 2506.02634) |
 | Load | The default is the share of a trace one GPU sustains with HBFlex packing, with room to spare, from a small model of the iteration (batch by Little's law, length-biased contexts, the slowest domain, the prefill chunk on one or two domains, GC). The tests run every model and workload at it for eight hours and require that no queue builds | this simulator |
 | Writes | KV collects in base-die SRAM and is programmed a stripe at a time; one block number is used on all 32 planes of a die together, at one page number. A write the store cannot place yet stays in SRAM and is retried; no page is ever dropped | OCP §5.4, §5.7, §11.2.2 |

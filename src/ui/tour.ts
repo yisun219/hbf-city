@@ -123,8 +123,8 @@ const STOPS: Stop[] = [
   {
     title: { en: 'Your turn', zh: '自己试试' },
     body: {
-      en: 'Use the scenario card on the left: switch the allocation to the arrival-order baseline and watch write amplification and GC copies climb, or try FlashAccel’s blocks per session, which copy nothing but strand capacity in half-written blocks. Change the model or workload too. Click anything to read what it is and where each number comes from.',
-      zh: '用左边的场景卡试试：把分配策略换成“基线：按到达顺序”，看写放大和 GC 搬运怎么涨；或者换成“FlashAccel：会话独占”，它什么都不用搬，却有不少容量卡在没写满的 block 里。也可以换模型或业务。点任何东西，都能看到它是什么、每个数字从哪来。',
+      en: 'Use the scenario card on the left: switch the allocation to the arrival-order baseline and watch write amplification and GC copies climb, or try FlashAccel’s blocks per session, which copy nothing but strand capacity in half-written blocks. Compare runs two policies on the same requests side by side; Follow a session lights up the blocks that hold one conversation’s KV. Click anything to read what it is and where each number comes from.',
+      zh: '用左边的场景卡试试：把分配策略换成“基线：按到达顺序”，看写放大和 GC 搬运怎么涨；或者换成“FlashAccel：会话独占”，它什么都不用搬，却有不少容量卡在没写满的 block 里。“对比”让两种策略处理同一串请求、并排看结果；“跟踪会话”会点亮存放某一段对话 KV 的 block。点任何东西，都能看到它是什么、每个数字从哪来。',
     },
     enter(api) {
       api.select(null)
