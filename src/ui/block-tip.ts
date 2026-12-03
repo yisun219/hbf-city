@@ -25,6 +25,8 @@ export interface BlockInfo {
   erases: number
   /** dies that share the superblock: the interleave width */
   width: number
+  /** pages of the followed session in it, if a session is followed and has any */
+  mine?: number
 }
 
 export interface BlockTip {
@@ -37,13 +39,14 @@ export function createBlockTip(root: HTMLElement): BlockTip {
   const what = el('div', { class: 'blocktip__what' })
   const wear = el('div', { class: 'blocktip__wear' })
   const unit = el('div', { class: 'blocktip__unit' })
-  const node = el('div', { class: 'blocktip', role: 'tooltip', hidden: '' }, where, what, wear, unit)
+  const mine = el('div', { class: 'blocktip__mine', hidden: '' })
+  const node = el('div', { class: 'blocktip', role: 'tooltip', hidden: '' }, where, what, mine, wear, unit)
   root.append(node)
   let key = ''
 
   return {
     show(x, y, b) {
-      const k = `${lang()}|${b.stack}.${b.die}.${b.plane}.${b.block}|${b.state}.${b.written}.${b.valid}.${b.erases}.${b.width}`
+      const k = `${lang()}|${b.stack}.${b.die}.${b.plane}.${b.block}|${b.state}.${b.written}.${b.valid}.${b.erases}.${b.width}.${b.mine ?? -1}`
       if (k !== key) {
         key = k
         where.textContent = t('tip.where', { s: b.stack, d: b.die, p: b.plane, b: b.block })
@@ -57,6 +60,8 @@ export function createBlockTip(root: HTMLElement): BlockTip {
                 : t('tip.closed', { v: b.valid, w: b.written })
         what.dataset.state = b.state
         wear.textContent = b.state === 'weights' ? t('tip.never') : t('tip.erases', { n: b.erases, k: HBF.peCycles / 1000 })
+        mine.hidden = b.mine === undefined
+        mine.textContent = b.mine === undefined ? '' : t('tip.mine', { m: b.mine, v: b.valid })
         unit.textContent = b.width === 1 ? t('tip.unit1', { b: b.block }) : t('tip.unitN', { b: b.block, w: b.width })
       }
       node.hidden = false

@@ -1,12 +1,13 @@
 import { HBF } from '../core/hbf-spec'
-import { t } from '../core/i18n'
+import { lang, t } from '../core/i18n'
 import { cssHex, P } from '../core/theme'
 import type { Palette } from '../core/theme'
 import { MODELS } from '../sim/models'
 import type { ModelId } from '../sim/models'
-import { POLICIES, WIDTHS } from '../sim/store'
+import type { History, SeriesKey } from '../sim/history'
+import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, domainDies } from '../sim/store'
 import type { InterleaveWidth, PolicyId } from '../sim/store'
-import type { Sim } from '../sim/sim'
+import type { FollowInfo, Sim } from '../sim/sim'
 import { TRACES } from '../sim/workload'
 import type { WorkloadId } from '../sim/workload'
 import type { BlockView } from '../world/sim-view'
@@ -16,9 +17,13 @@ import { card, el } from './dom'
  * SIMULATION PANELS — playback bar, scenario card, live metrics and legend.
  *
  * Metrics are tiles: one number, its unit and a short caption, so they read
- * at a glance and never wrap mid-value. The legend follows what the blocks
- * show right now: their state, or their wear. Changing the scenario restarts
- * the simulation from an empty KV cache.
+ * at a glance and never wrap mid-value, with a sparkline of the run so far.
+ * The legend follows what the blocks show right now: their state, or their
+ * wear. Changing the scenario restarts the simulation from an empty KV cache.
+ *
+ * Two optional cards sit under the scenario: a comparison with a second
+ * policy run on the same requests, and a followed session, whose blocks the
+ * 3D view highlights.
  * ==========================================================================*/
 
 export interface Scenario {
@@ -38,11 +43,29 @@ export interface SimPanelActions {
   setScenario(s: Scenario): void
   skip(seconds: number): void
   setView(v: BlockView): void
+  /** run a second policy on the same requests, or stop */
+  setCompare(p: PolicyId | null): void
+  /** show the compared policy in 3D and compare with the current one */
+  swapCompare(): void
+  exportCsv(): void
+  /** follow another session (the first, or the next) */
+  follow(): void
+  unfollow(): void
+  /** fly to the followed session's die */
+  locateFollow(): void
+}
+
+/** What the comparison and the followed session look like this frame. */
+export interface PanelExtra {
+  cmp: Sim | null
+  /** the compared run is behind the shown one, catching up */
+  cmpBehind: boolean
+  follow: FollowInfo | null
 }
 
 export interface SimPanel {
-  sync(): void
-  update(sim: Sim, playing: boolean, speed: number, load: number, wearRange: { min: number; max: number }): void
+  sync(compare: PolicyId | null): void
+  update(sim: Sim, playing: boolean, speed: number, load: number, wearRange: { min: number; max: number }, extra: PanelExtra): void
   setView(v: BlockView): void
   /** re-read palette colours into the legend and capacity bar */
   repaint(): void
@@ -82,6 +105,11 @@ function count(n: number): string {
   return n.toFixed(n < 10 ? 2 : 0)
 }
 
+/** a whole count: exact below 1,000, then in thousands */
+function whole(n: number): string {
+  return n < 1000 ? String(Math.round(n)) : count(n)
+}
+
 function life(s: number): [string, string] {
   if (!Number.isFinite(s) || s <= 0) return ['—', '']
   const y = s / (365 * 86400)
@@ -98,20 +126,103 @@ function life(s: number): [string, string] {
 interface Tile {
   root: HTMLElement
   set(value: string, unit: string, sub?: string, tone?: 'warn' | 'bad' | ''): void
+  /** the series its sparkline draws, if any */
+  series?: SeriesKey
+  spark?: Spark
 }
 
-function tile(key: string): Tile {
+function tile(key: string, series?: SeriesKey, fmt?: (v: number) => string): Tile {
   const v = el('span', { class: 'tile__v' })
   const u = el('span', { class: 'tile__u' })
   const sub = el('span', { class: 'tile__sub' })
-  const root = el('div', { class: 'tile', title: t(`${key}.title`) }, el('span', { class: 'tile__lab' }, t(key)), el('span', { class: 'tile__num' }, v, u), sub)
+  const sp = series ? spark(fmt ?? ((x) => x.toPrecision(3))) : undefined
+  const num = el('span', { class: 'tile__num' }, v, u)
+  if (sp) num.append(sp.root)
+  const root = el('div', { class: 'tile', title: t(`${key}.title`) }, el('span', { class: 'tile__lab' }, t(key)), num, sub)
   return {
     root,
+    series,
+    spark: sp,
     set(value, unit, s = '', tone = '') {
       if (v.textContent !== value) v.textContent = value
       if (u.textContent !== unit) u.textContent = unit
       if (sub.textContent !== s) sub.textContent = s
       root.dataset.tone = tone
+    },
+  }
+}
+
+/* ---- sparklines ---------------------------------------------------------------------- */
+
+const SVGNS = 'http://www.w3.org/2000/svg'
+function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string> = {}): SVGElementTagNameMap[K] {
+  const n = document.createElementNS(SVGNS, tag)
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v)
+  return n
+}
+
+const SW = 100
+const SH = 24
+
+/** Smallest and largest value of a series (0 included, so a rate never looks like it starts from nothing). */
+function extent(h: History, key: SeriesKey, floor = 0): [number, number] {
+  let lo = floor
+  let hi = floor
+  for (let i = 0; i < h.n; i++) {
+    const v = h.value(key, i)
+    if (v < lo) lo = v
+    if (v > hi) hi = v
+  }
+  return [lo, hi]
+}
+
+/** Polyline through the samples, x over [0, tEnd], y over [lo, hi]. */
+function linePath(h: History, key: SeriesKey, tEnd: number, lo: number, hi: number): string {
+  if (h.n < 2 || tEnd <= 0) return ''
+  const span = hi - lo || 1
+  let d = ''
+  for (let i = 0; i < h.n; i++) {
+    const x = (h.time(i) / tEnd) * SW
+    const y = SH - 1.5 - ((h.value(key, i) - lo) / span) * (SH - 3)
+    d += `${i ? 'L' : 'M'}${x.toFixed(2)} ${y.toFixed(2)}`
+  }
+  return d
+}
+
+interface Spark {
+  root: SVGSVGElement
+  draw(h: History, key: SeriesKey, floor?: number): void
+}
+
+/** A sparkline of one series since t = 0; its tooltip gives the span and the range. */
+function spark(fmt: (v: number) => string): Spark {
+  const root = svgEl('svg', { class: 'spark', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' })
+  const area = svgEl('path', { class: 'spark__area' })
+  const line = svgEl('path', { class: 'spark__line' })
+  const tip = svgEl('title')
+  root.append(tip, area, line)
+  return {
+    root,
+    draw(h, key, floor = 0) {
+      if (h.n < 2) {
+        line.setAttribute('d', '')
+        area.setAttribute('d', '')
+        tip.textContent = ''
+        return
+      }
+      const tEnd = h.time(h.n - 1)
+      const [lo, hi] = extent(h, key, floor)
+      const d = linePath(h, key, tEnd, lo, hi)
+      line.setAttribute('d', d)
+      area.setAttribute('d', `${d}L${SW} ${SH}L0 ${SH}Z`)
+      let mn = Infinity
+      let mx = -Infinity
+      for (let i = 0; i < h.n; i++) {
+        const v = h.value(key, i)
+        mn = Math.min(mn, v)
+        mx = Math.max(mx, v)
+      }
+      tip.textContent = t('spark.title', { t: clock(tEnd), lo: fmt(mn), hi: fmt(mx) })
     },
   }
 }
@@ -256,21 +367,275 @@ export function createSimPanel(
   )
   leftCol.append(sc.root)
 
+  /* ---- comparison ---------------------------------------------------------------- */
+  let cmpPolicy: PolicyId | null = null
+  const cmpSel = el('select', { 'aria-label': t('f.compare') })
+  cmpSel.append(el('option', { value: '' }, t('cmp.none')))
+  {
+    let group: HTMLOptGroupElement | null = null
+    for (const p of Object.keys(POLICIES) as PolicyId[]) {
+      const g = t(POLICIES[p].group)
+      if (!group || group.label !== g) {
+        group = el('optgroup', { label: g })
+        cmpSel.append(group)
+      }
+      group.append(el('option', { value: p }, t(`pol.${p}.short`)))
+    }
+  }
+  cmpSel.addEventListener('change', () => act.setCompare(cmpSel.value ? (cmpSel.value as PolicyId) : null))
+  sc.body.insertBefore(el('label', { class: 'field' }, el('span', { class: 'field__lab' }, t('f.compare')), cmpSel), fWidth.root)
+
+  const swapBtn = el('button', { type: 'button', class: 'btn btn--small', title: t('cmp.swap.title') }, t('cmp.swap'))
+  swapBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    act.swapCompare()
+  })
+  const cmpCard = card('compare', t('cmp.title'))
+  cmpCard.tools.append(swapBtn)
+  const cmpKeyA = el('span', { class: 'cmp__name' })
+  const cmpKeyB = el('span', { class: 'cmp__name' })
+  const cmpBehind = el('p', { class: 'note cmp__behind', hidden: '' })
+  interface CmpRow {
+    key: string
+    series?: SeriesKey
+    floor?: number
+    a: HTMLElement
+    b: HTMLElement
+    lineA: SVGPathElement
+    lineB: SVGPathElement
+    get(sim: Sim): string
+    /** lower is better: the better value is marked */
+    lower?: boolean
+    /** differences up to this much are a tie (default: 2% of the larger) */
+    tol?: number
+    num?(sim: Sim): number
+  }
+  const lifeOf = (sim: Sim): number => {
+    const w = sim.wear()
+    return w.max === 0 || Number.isNaN(w.lifeSeconds) ? NaN : w.lifeSeconds
+  }
+  type CmpSpec = Omit<CmpRow, 'a' | 'b' | 'lineA' | 'lineB'>
+  const cmpSpecs: CmpSpec[] = [
+    { key: 'cmp.waf', series: 'waf', floor: 1, get: (x) => `${x.waf().toFixed(2)}×`, num: (x) => x.waf(), lower: true },
+    { key: 'cmp.gc', series: 'gcBps', get: (x) => rateS(x.metrics.gcBps), num: (x) => x.metrics.gcBps, lower: true },
+    { key: 'cmp.erases', series: 'eraseRowsPerSec', get: (x) => `${(x.metrics.erasesPerSec * x.store.width).toFixed(2)}/s`, num: (x) => x.metrics.erasesPerSec, lower: true },
+    { key: 'cmp.wear', series: 'wearMax', get: (x) => String(x.store.stats.maxErase), num: (x) => x.store.stats.maxErase, lower: true },
+    {
+      key: 'cmp.life',
+      get: (x) => {
+        const l = lifeOf(x)
+        return Number.isFinite(l) ? life(l).join(' ') : t('cmp.lifeWait')
+      },
+      num: (x) => -lifeOf(x),
+      lower: true,
+    },
+    { key: 'cmp.valid', series: 'validShare', get: (x) => `${(x.capacity().valid * 100).toFixed(0)}%` },
+    { key: 'cmp.open', series: 'openShare', get: (x) => `${(x.capacity().open * 100).toFixed(0)}%`, num: (x) => x.capacity().open, lower: true, tol: 0.01 },
+    { key: 'cmp.tpot', series: 'tpot', get: (x) => durS(x.metrics.tpot), num: (x) => x.metrics.tpot, lower: true },
+    { key: 'cmp.tok', series: 'outputTokPerSec', get: (x) => count(x.metrics.outputTokPerSec), num: (x) => -x.metrics.outputTokPerSec, lower: true },
+    { key: 'cmp.dropped', series: 'dropped', get: (x) => String(x.metrics.dropped), num: (x) => x.metrics.dropped, lower: true },
+  ]
+  const cmpRows: CmpRow[] = cmpSpecs.map((r) => ({ ...r, a: el('span', { class: 'cmp__v' }), b: el('span', { class: 'cmp__v' }), lineA: svgEl('path', { class: 'spark__line' }), lineB: svgEl('path', { class: 'spark__line spark__line--b' }) }))
+  const cmpGrid = el('div', { class: 'cmp', role: 'table', 'aria-label': t('cmp.title') })
+  cmpGrid.append(el('span', { class: 'cmp__h' }), el('span', { class: 'cmp__h' }, 'A'), el('span', { class: 'cmp__h' }, 'B'))
+  for (const r of cmpRows) {
+    // the label, with both runs' trend under it
+    const lab = el('span', { class: 'cmp__lab', title: t(`${r.key}.title`) }, el('span', { class: 'cmp__name' }, t(r.key)))
+    if (r.series) {
+      const sp = svgEl('svg', { class: 'spark spark--cmp', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' })
+      sp.append(r.lineB, r.lineA)
+      lab.append(sp)
+    }
+    cmpGrid.append(lab, r.a, r.b)
+  }
+  cmpCard.body.append(
+    el('p', { class: 'cmp__keys' },
+      el('span', { class: 'cmp__key' }, el('i', { class: 'cmp__swatch' }), 'A ', cmpKeyA),
+      el('span', { class: 'cmp__key' }, el('i', { class: 'cmp__swatch cmp__swatch--b' }), 'B ', cmpKeyB),
+    ),
+    cmpGrid,
+    cmpBehind,
+    el('p', { class: 'note' }, t('cmp.note')),
+  )
+  cmpCard.root.hidden = true
+  leftCol.append(cmpCard.root)
+
+  function drawCompare(a: Sim, b: Sim, behind: boolean): void {
+    cmpKeyA.textContent = t(`pol.${a.store.policy}.short`)
+    cmpKeyB.textContent = t(`pol.${b.store.policy}.short`)
+    cmpBehind.hidden = !behind
+    if (behind) cmpBehind.textContent = t('cmp.behind', { t: clock(b.now), a: clock(a.now) })
+    const ha = a.history
+    const hb = b.history
+    // both lines on one time axis and one value axis
+    const tEnd = Math.max(ha.n ? ha.time(ha.n - 1) : 0, hb.n ? hb.time(hb.n - 1) : 0)
+    for (const r of cmpRows) {
+      r.a.textContent = r.get(a)
+      r.b.textContent = behind ? '…' : r.get(b)
+      r.a.title = r.a.textContent === t('cmp.lifeWait') ? t('cmp.lifeWait.title') : ''
+      r.b.title = r.b.textContent === t('cmp.lifeWait') && !behind ? t('cmp.lifeWait.title') : ''
+      if (r.num && !behind) {
+        const va = r.num(a)
+        const vb = r.num(b)
+        const tie = !Number.isFinite(va) || !Number.isFinite(vb) || Math.abs(va - vb) <= (r.tol ?? 0.02 * Math.max(Math.abs(va), Math.abs(vb)))
+        r.a.dataset.better = String(!tie && (r.lower ? va < vb : va > vb))
+        r.b.dataset.better = String(!tie && (r.lower ? vb < va : vb > va))
+      } else {
+        r.a.dataset.better = 'false'
+        r.b.dataset.better = 'false'
+      }
+      if (!r.series) continue
+      const [loA, hiA] = extent(ha, r.series, r.floor ?? 0)
+      const [loB, hiB] = extent(hb, r.series, r.floor ?? 0)
+      const lo = Math.min(loA, loB)
+      const hi = Math.max(hiA, hiB)
+      r.lineA.setAttribute('d', linePath(ha, r.series, tEnd, lo, hi))
+      r.lineB.setAttribute('d', linePath(hb, r.series, tEnd, lo, hi))
+    }
+  }
+
+  /* ---- followed session ------------------------------------------------------------- */
+  const followCard = card('follow', t('fol.title'))
+  const folStart = el('button', { type: 'button', class: 'btn btn--small btn--accent', title: t('fol.start.title') }, t('fol.start'))
+  folStart.addEventListener('click', (e) => {
+    e.stopPropagation()
+    act.follow()
+  })
+  const folLocate = el('button', { type: 'button', class: 'btn btn--small', title: t('fol.locate.title') }, t('fol.locate'))
+  folLocate.addEventListener('click', (e) => {
+    e.stopPropagation()
+    act.locateFollow()
+  })
+  const folStop = el('button', { type: 'button', class: 'btn btn--small', title: t('fol.stop.title') }, '×')
+  folStop.setAttribute('aria-label', t('fol.stop.title'))
+  folStop.addEventListener('click', (e) => {
+    e.stopPropagation()
+    act.unfollow()
+  })
+  followCard.tools.append(folLocate, folStart, folStop)
+  const folIntro = el('p', { class: 'note' }, t('fol.intro'))
+  const folHead = el('p', { class: 'fol__head' })
+  const folStatus = el('p', { class: 'fol__status' })
+  const folFacts = el('dl', { class: 'spec fol__facts' })
+  const folShare = el('p', { class: 'fol__share' })
+  const folBlocks = el('div', { class: 'fol__blocks', role: 'list', 'aria-label': t('fol.blocks.aria') })
+  const folMore = el('p', { class: 'note fol__more' })
+  const folNote = el('p', { class: 'note' })
+  const folBody = el('div', { class: 'fol', hidden: '' }, folHead, folStatus, folFacts, folShare, folBlocks, folMore, folNote)
+  followCard.body.append(folIntro, folBody)
+  leftCol.append(followCard.root)
+  const FOL_MAX_BLOCKS = 32
+  let folKey = ''
+
+  function mib(bytes: number): string {
+    if (bytes >= 2 ** 30) return `${(bytes / 2 ** 30).toFixed(2)} GiB`
+    if (bytes >= 2 ** 20) return `${(bytes / 2 ** 20).toFixed(bytes >= 10 * 2 ** 20 ? 0 : 1)} MiB`
+    return `${(bytes / 2 ** 10).toFixed(0)} KiB`
+  }
+
+  function drawFollow(sim: Sim, f: FollowInfo | null): void {
+    folStart.textContent = f ? t('fol.next') : t('fol.start')
+    folStart.title = f ? t('fol.next.title') : t('fol.start.title')
+    folLocate.hidden = !f
+    folStop.hidden = !f
+    folIntro.hidden = !!f
+    folBody.hidden = !f
+    if (!f) {
+      folKey = ''
+      return
+    }
+    const w = sim.store.width
+    const dies = domainDies(w, f.domain)
+    const g = dies[0]
+    const stack = Math.floor(g / HBF.diesPerStack)
+    folHead.textContent =
+      w === 1
+        ? t('fol.head1', { id: f.id, s: stack, d: g % HBF.diesPerStack })
+        : t('fol.headN', { id: f.id, s: stack, d: dies.map((x) => x % HBF.diesPerStack).join(', ') })
+    const turn = t('fol.turn', { i: Math.max(1, f.turn), n: f.turns })
+    folStatus.dataset.status = f.status
+    folStatus.textContent =
+      f.status === 'running'
+        ? `${turn} · ${t(`fol.phase.${f.phase ?? 'decode'}`, { n: whole(f.left) })}`
+        : f.status === 'idle'
+          ? `${turn} · ${t('fol.idle', { t: dur(f.nextAt - sim.now).join(' ').trim() })}`
+          : f.status === 'done'
+            ? `${turn} · ${t('fol.done')}`
+            : f.turn < f.turns
+              ? `${turn} · ${t('fol.evicted', { t: dur(f.nextAt - sim.now).join(' ').trim() })}`
+              : `${turn} · ${t('fol.gone')}`
+    const kvBytes = f.kvPages * sim.store.stripeBytes
+    const rows: [string, string][] = [
+      [t('fol.ctx'), f.status === 'evicted' ? '—' : t('fol.tokens', { n: whole(f.ctxTokens) })],
+      [t('fol.kv'), f.blocks.length === 1 ? t('fol.kvv1', { b: mib(kvBytes) }) : t('fol.kvv', { b: mib(kvBytes), n: f.blocks.length })],
+    ]
+    if (f.sramBytes > 0) rows.push([t('fol.sram'), mib(f.sramBytes)])
+    if (sim.store.spec.place === 'label') rows.push([t('fol.label'), t('fol.labelv', { k: f.label, m: LABEL_WINDOW / 60 })])
+    if (f.evictions > 0) rows.push([t('fol.evictions'), String(f.evictions)])
+    folFacts.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
+
+    // how much of the valid data in its blocks is its own: the placement policy at work
+    let mine = 0
+    let validAll = 0
+    for (const b of f.blocks) {
+      mine += b.mine
+      validAll += b.valid
+    }
+    folShare.textContent = f.blocks.length ? t('fol.share', { p: ((100 * mine) / Math.max(1, validAll)).toFixed(0) }) : ''
+
+    const key = f.blocks.map((b) => `${b.sb}.${b.mine}.${b.valid}.${b.written}.${b.state}`).join('|') + lang()
+    if (key !== folKey) {
+      folKey = key
+      const cells: HTMLElement[] = []
+      for (const b of f.blocks.slice(0, FOL_MAX_BLOCKS)) {
+        const others = b.valid - b.mine
+        const invalid = b.written - b.valid
+        const unwritten = HBF.pagesPerBlock - b.written
+        const seg = (n: number, cls: string) => {
+          const i = el('i', { class: cls })
+          i.style.flexGrow = String(n)
+          return i
+        }
+        const blk = b.sb % HBF.blocksPerPlane
+        const open = b.state === SbState.Open
+        cells.push(
+          el('span', {
+            class: `fol__blk${open ? ' fol__blk--open' : ''}`,
+            role: 'listitem',
+            title: t(open ? 'fol.blk.open' : 'fol.blk', { b: blk, m: b.mine, o: others, i: invalid, u: unwritten }),
+          },
+          el('span', { class: 'fol__bar' }, seg(b.mine, 'fol__mine'), seg(others, 'fol__other'), seg(invalid, 'fol__inv'), seg(unwritten, 'fol__free')),
+          el('span', { class: 'fol__id' }, String(blk)),
+          ),
+        )
+      }
+      folBlocks.replaceChildren(...cells)
+    }
+    folMore.hidden = f.blocks.length <= FOL_MAX_BLOCKS
+    folMore.textContent = t('fol.more', { n: f.blocks.length - FOL_MAX_BLOCKS })
+    folNote.textContent = t(`fol.note.${sim.store.spec.place}`)
+  }
+
   /* ---- metrics card ------------------------------------------------------------- */
+  const durS = (v: number) => dur(v).join(' ').trim()
+  const rateS = (v: number) => rate(v).join(' ')
   const tl = {
-    tpot: tile('tile.tpot'),
-    ttft: tile('tile.ttft'),
-    tokens: tile('tile.decode'),
-    reqs: tile('tile.reqs'),
-    reads: tile('tile.reads'),
-    writes: tile('tile.writes'),
-    gc: tile('tile.gc'),
-    erases: tile('tile.erases'),
-    waf: tile('tile.waf'),
-    turn: tile('tile.turn'),
-    wear: tile('tile.wear'),
+    tpot: tile('tile.tpot', 'tpot', durS),
+    ttft: tile('tile.ttft', 'ttft', durS),
+    tokens: tile('tile.decode', 'outputTokPerSec', (v) => `${count(v)} tok/s`),
+    reqs: tile('tile.reqs', 'completedPerSec', (v) => `${v.toFixed(2)}/s`),
+    reads: tile('tile.reads', 'readBps', rateS),
+    writes: tile('tile.writes', 'kvWriteBps', rateS),
+    gc: tile('tile.gc', 'gcBps', rateS),
+    erases: tile('tile.erases', 'eraseRowsPerSec', (v) => `${v.toFixed(v < 10 ? 2 : 0)}/s`),
+    waf: tile('tile.waf', 'waf', (v) => `${v.toFixed(2)}×`),
+    turn: tile('tile.turn', 'turnovers', (v) => `${v.toFixed(2)}×`),
+    wear: tile('tile.wear', 'wearMax', (v) => v.toFixed(0)),
     life: tile('tile.life'),
   }
+  const sparkTiles = Object.values(tl).filter((x) => x.spark)
+  let drawnVersion = -1
+  let drawnHistory: History | null = null
   const grid = (...ts: Tile[]) => el('div', { class: 'tiles' }, ...ts.map((x) => x.root))
   const capValid = el('i', {})
   const capInvalid = el('i', {})
@@ -278,6 +643,43 @@ export function createSimPanel(
   const capFree = el('i', {})
   const capLine = el('p', { class: 'cap__line', title: t('cap.title') })
   const capTotal = el('span', { class: 'sec__aside' })
+  // KV capacity over the run: the four shares stacked, bottom to top as in the bar, left to right
+  const capHist = svgEl('svg', { class: 'caphist', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', role: 'img' })
+  const capHistTip = svgEl('title')
+  const CAP_SERIES: { key: SeriesKey; color: keyof Palette }[] = [
+    { key: 'validShare', color: 'kv' },
+    { key: 'reclaimableShare', color: 'invalid' },
+    { key: 'openShare', color: 'kvTail' },
+    { key: 'freeShare', color: 'free' },
+  ]
+  const capAreas = CAP_SERIES.map(() => svgEl('path'))
+  capHist.append(capHistTip, ...capAreas)
+  function drawCapHist(h: History): void {
+    capHist.setAttribute('aria-label', t('caphist.aria'))
+    if (h.n < 2) {
+      for (const a of capAreas) a.setAttribute('d', '')
+      capHistTip.textContent = ''
+      return
+    }
+    const tEnd = h.time(h.n - 1)
+    // the stack's lower edge, per sample, from the top of the chart down
+    const base = new Float64Array(h.n)
+    for (let k = 0; k < CAP_SERIES.length; k++) {
+      const key = CAP_SERIES[k].key
+      let top = ''
+      let bottom = ''
+      for (let i = 0; i < h.n; i++) {
+        const x = ((h.time(i) / tEnd) * SW).toFixed(2)
+        const y0 = base[i]
+        const y1 = Math.min(1, y0 + h.value(key, i))
+        base[i] = y1
+        top += `${i ? 'L' : 'M'}${x} ${(y0 * SH).toFixed(2)}`
+        bottom = `L${x} ${(y1 * SH).toFixed(2)}${bottom}`
+      }
+      capAreas[k].setAttribute('d', `${top}${bottom}Z`)
+    }
+    capHistTip.textContent = t('caphist.title', { t: clock(tEnd) })
+  }
   const viewState = el('button', { type: 'button', class: 'seg__b' }, t('seg.state'))
   const viewWear = el('button', { type: 'button', class: 'seg__b' }, t('seg.wear'))
   viewState.addEventListener('click', (e) => {
@@ -310,6 +712,12 @@ export function createSimPanel(
   )
 
   const mc = card('metrics', t('mc.title'))
+  const csvBtn = el('button', { type: 'button', class: 'btn btn--small', title: t('csv.title') }, t('csv'))
+  csvBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    act.exportCsv()
+  })
+  mc.tools.append(csvBtn)
   mc.tools.append(el('div', { class: 'seg', role: 'group', 'aria-label': t('seg.aria'), title: t('seg.title') }, viewState, viewWear))
   mc.body.append(
     el('h4', { class: 'sec' }, t('sec.serving')),
@@ -319,11 +727,13 @@ export function createSimPanel(
     el('h4', { class: 'sec sec--split' }, el('span', {}, t('sec.capacity')), capTotal),
     el('div', { class: 'cap', title: t('cap.title') }, capValid, capInvalid, capOpen, capFree),
     capLine,
+    capHist,
     el('h4', { class: 'sec' }, t('sec.endurance')),
     grid(tl.waf, tl.turn, tl.wear, tl.life),
     legendState,
     legendWear,
     el('p', { class: 'note' }, t('mc.note')),
+    el('p', { class: 'note' }, t('mc.spark')),
   )
   // On narrow screens the right column is hidden: the Live card joins the left
   // column, under the scenario, so the metrics the tour refers to stay reachable.
@@ -338,6 +748,7 @@ export function createSimPanel(
 
   function repaint(): void {
     for (const { dot, key } of dots) dot.style.background = cssHex(P[key])
+    CAP_SERIES.forEach((c, k) => capAreas[k].setAttribute('fill', cssHex(P[c.color])))
     capValid.style.background = cssHex(P.kv)
     capInvalid.style.background = cssHex(P.invalid)
     capOpen.style.background = cssHex(P.kvTail)
@@ -349,7 +760,12 @@ export function createSimPanel(
     dispose() {
       narrow?.removeEventListener?.('change', place)
     },
-    sync() {
+    sync(compare) {
+      cmpPolicy = compare
+      cmpSel.value = compare ?? ''
+      // comparing a policy with itself says nothing
+      for (const o of cmpSel.querySelectorAll('option')) o.disabled = o.value === cur.policy
+      cmpCard.root.hidden = compare === null
       fModel.sync()
       fWork.sync()
       fPolicy.sync()
@@ -360,7 +776,7 @@ export function createSimPanel(
       policyNote.textContent = t(`pol.${cur.policy}.detail`)
       workNote.textContent = t(`wl.${cur.workload}.desc`)
     },
-    update(sim, playing, speed, load, wearRange) {
+    update(sim, playing, speed, load, wearRange, extra) {
       play.textContent = playing ? '❚❚' : '▶'
       play.classList.toggle('btn--on', playing)
       play.setAttribute('aria-label', playing ? t('play.pause') : t('play.play'))
@@ -423,6 +839,16 @@ export function createSimPanel(
         const years = ls / (365 * 86400)
         tl.life.set(lV, lU, t('sub.life', { k: HBF.peCycles / 1000 }), years < 1 ? 'bad' : years < 5 ? 'warn' : '')
       }
+
+      const h = sim.history
+      if (h !== drawnHistory || h.version !== drawnVersion) {
+        drawnHistory = h
+        drawnVersion = h.version
+        for (const x of sparkTiles) x.spark!.draw(h, x.series!, x.series === 'waf' ? 1 : 0)
+        drawCapHist(h)
+      }
+      if (extra.cmp && cmpPolicy) drawCompare(sim, extra.cmp, extra.cmpBehind)
+      drawFollow(sim, extra.follow)
 
       viewState.classList.toggle('seg__b--on', view === 'state')
       viewWear.classList.toggle('seg__b--on', view === 'wear')

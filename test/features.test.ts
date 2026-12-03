@@ -1,0 +1,150 @@
+import { describe, expect, it } from 'vitest'
+import { HISTORY_CAP, HISTORY_FIRST_INTERVAL, SERIES, createHistory } from '../src/sim/history'
+import type { Sample } from '../src/sim/history'
+import { createSim, suggestedLoad } from '../src/sim/sim'
+import { SbState } from '../src/sim/store'
+import { MAX_SKIP_HOURS, shareUrl, writeScenario } from '../src/ui/share'
+
+const sampleOf = (v: number): Sample => Object.fromEntries(SERIES.map((k) => [k, v])) as Sample
+
+describe('metric history', () => {
+  it('samples on an even grid and halves its resolution when full, keeping t = 0', () => {
+    const h = createHistory()
+    for (let now = 0; now <= 100_000; now += 1.7) h.record(now, () => sampleOf(now))
+    expect(h.n).toBeGreaterThan(HISTORY_CAP / 2)
+    expect(h.n).toBeLessThanOrEqual(HISTORY_CAP)
+    expect(h.time(0)).toBe(0)
+    for (let i = 1; i < h.n; i++) expect(h.time(i) - h.time(i - 1)).toBeCloseTo(h.interval, 9)
+    // a power-of-two multiple of the first interval
+    expect(Math.log2(h.interval / HISTORY_FIRST_INTERVAL) % 1).toBe(0)
+    // each sample is the value at the first step at or after its grid time
+    for (let i = 0; i < h.n; i++) {
+      expect(h.value('waf', i)).toBeGreaterThanOrEqual(h.time(i))
+      expect(h.value('waf', i) - h.time(i)).toBeLessThan(1.7 + 1e-9)
+    }
+  })
+
+  it('is recorded by the simulator however the run is stepped', () => {
+    const a = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'hbflex', load: 0.5 })
+    a.run(2 * 3600)
+    const h = a.history
+    expect(h.time(h.n - 1)).toBeLessThanOrEqual(a.now)
+    expect(a.now - h.time(h.n - 1)).toBeLessThan(h.interval + 2)
+    expect(h.value('waf', h.n - 1)).toBeCloseTo(a.waf(), 1)
+    const c = a.capacity()
+    const last = h.n - 1
+    expect(h.value('validShare', last) + h.value('reclaimableShare', last) + h.value('openShare', last) + h.value('freeShare', last)).toBeCloseTo(1, 6)
+    expect(c.valid).toBeGreaterThan(0)
+  })
+})
+
+describe('comparison', () => {
+  it('feeds two policies the same requests: identical until the cache first fills', () => {
+    const load = suggestedLoad('qwen3-235b', 'toC')
+    const a = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'hbflex', load })
+    const b = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'arrival', load })
+    a.run(1800)
+    b.run(1800)
+    expect(b.logicalBytes()).toBe(a.logicalBytes())
+    expect(b.metrics.completedPerSec).toBe(a.metrics.completedPerSec)
+  })
+
+  it('a compared run catches up in budgeted slices and lands on the same time', () => {
+    const b = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'arrival', load: 0.5 })
+    for (let i = 0; i < 1000 && b.now < 600; i++) b.catchUp(600, 5)
+    expect(b.now).toBeGreaterThanOrEqual(600)
+    expect(b.now).toBeLessThan(603)
+  })
+})
+
+describe('following a session', () => {
+  for (const policy of ['hbflex', 'arrival', 'flashaccel'] as const) {
+    it(`reports exactly the pages and blocks the store holds for it (${policy})`, () => {
+      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, load: suggestedLoad('qwen3-235b', 'toC') })
+      sim.run(3 * 3600)
+      const id = sim.follow()
+      expect(id).not.toBeNull()
+      for (let k = 0; k < 20; k++) {
+        const f = sim.followInfo()!
+        expect(f.id).toBe(id)
+        const sum = f.blocks.reduce((a, b) => a + b.mine, 0)
+        expect(sum).toBe(f.kvPages)
+        for (const b of f.blocks) {
+          expect(b.mine).toBeGreaterThan(0)
+          expect(b.mine).toBeLessThanOrEqual(b.valid)
+          expect(b.valid).toBeLessThanOrEqual(b.written)
+          expect([SbState.Open, SbState.Closed]).toContain(b.state)
+          // per-session blocks hold nobody else's valid pages
+          if (policy === 'flashaccel') expect(b.mine).toBe(b.valid)
+          // the session's domain owns every block of it, unless a full domain spilled it elsewhere
+        }
+        if (f.status === 'evicted') expect(f.kvPages).toBe(0)
+        if (f.status === 'running') expect(f.phase).not.toBeNull()
+        if (f.status === 'idle') expect(f.nextAt).toBeGreaterThan(sim.now)
+        expect(f.turn).toBeLessThanOrEqual(f.turns)
+        sim.run(120)
+      }
+      sim.store.check()
+    })
+  }
+
+  it('picks a different session each time it is asked for another', () => {
+    const sim = createSim({ model: 'deepseek-v3', workload: 'coding', policy: 'hbflex', load: 0.5 })
+    sim.run(3600)
+    const seen = new Set<number>()
+    for (let i = 0; i < 5; i++) seen.add(sim.follow()!)
+    expect(seen.size).toBe(5)
+    sim.unfollow()
+    expect(sim.followInfo()).toBeNull()
+  })
+})
+
+describe('share link', () => {
+  const scenario = { model: 'hunyuan3', workload: 'coding', policy: 'greedy', width: 4, loadScale: 0.75 } as const
+
+  it('carries the scenario, comparison, view and time, in whole minutes', () => {
+    const u = new URL(
+      shareUrl('https://example.org/hbf-city/?tour=3&x=1#a', {
+        lang: 'zh',
+        theme: 'day',
+        scenario,
+        compare: 'arrival',
+        blocks: 'wear',
+        speed: 3600,
+        now: 5 * 3600 + 17 * 60 + 41,
+        selected: 'stack.2.die.7',
+      }),
+    )
+    const p = u.searchParams
+    expect(u.pathname).toBe('/hbf-city/')
+    expect(u.hash).toBe('')
+    expect(p.get('tour')).toBeNull()
+    expect(Object.fromEntries(p)).toEqual({
+      lang: 'zh',
+      theme: 'day',
+      model: 'hunyuan3',
+      workload: 'coding',
+      policy: 'greedy',
+      width: '4',
+      load: '0.75',
+      compare: 'arrival',
+      speed: '3600',
+      blocks: 'wear',
+      skip: String(Math.round(((5 * 60 + 17) / 60) * 1000) / 1000),
+      select: 'stack.2.die.7',
+    })
+  })
+
+  it('caps the replay and leaves defaults out', () => {
+    const p = new URL(shareUrl('https://example.org/', { lang: 'en', theme: 'night', scenario: { ...scenario, loadScale: 1 }, compare: null, blocks: 'state', speed: 600, now: 500 * 3600, selected: null })).searchParams
+    expect(p.get('skip')).toBe(String(MAX_SKIP_HOURS))
+    expect(p.has('load')).toBe(false)
+    expect(p.has('compare')).toBe(false)
+    expect(p.has('blocks')).toBe(false)
+    const q = new URLSearchParams('compare=hbflex&load=0.5&lang=en')
+    writeScenario(q, { ...scenario, loadScale: 1 }, null)
+    expect(q.has('compare')).toBe(false)
+    expect(q.has('load')).toBe(false)
+    expect(q.get('lang')).toBe('en')
+  })
+})

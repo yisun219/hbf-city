@@ -21,6 +21,9 @@ import type { OccupancyAtlas } from './occupancy'
  *
  * An erase flashes the erased block row bright for a moment, so a storm of
  * reclamation is visible exactly where it happens.
+ *
+ * While a session is followed, its blocks are painted in the follow colour
+ * and every other block is dimmed toward the free colour, in either view.
  * ==========================================================================*/
 
 export type BlockView = 'state' | 'wear'
@@ -31,6 +34,8 @@ export interface SimView {
   update(store: Store, nowMs: number): void
   repaintAll(store: Store): void
   setPalette(mode: ThemeMode, p: Palette): void
+  /** superblocks of a followed session, or null; repaints what changed */
+  setHighlight(store: Store, sbs: readonly number[] | null): void
   /** erase-count range of the last wear repaint, for the legend */
   readonly wearRange: { min: number; max: number }
 }
@@ -70,6 +75,13 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
   let openC = rgb(0)
   let free = rgb(0)
   let wearWeights = rgb(0)
+  let followC = rgb(0)
+  /** 1 for a highlighted superblock; empty when nothing is followed */
+  let hl = new Uint8Array(0)
+  let hlList: number[] = []
+  let hlOn = false
+  /** share of the way a non-followed block moves toward the free colour */
+  const DIM = 0.72
   const wearRange = { min: 0, max: 0 }
   let lastWear = -Infinity
   const tmp = [0, 0, 0]
@@ -130,6 +142,19 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       g = free[1] + (g - free[1]) * (0.35 + 0.65 * filled)
       b = free[2] + (b - free[2]) * (0.35 + 0.65 * filled)
       glow = 0.26 + (1 - v) * 0.1
+    }
+    if (hlOn && !flash) {
+      if (hl[sb]) {
+        r = followC[0]
+        g = followC[1]
+        b = followC[2]
+        glow = 0.9
+      } else {
+        r += (free[0] - r) * DIM
+        g += (free[1] - g) * DIM
+        b += (free[2] - b) * DIM
+        glow *= 0.2
+      }
     }
     const a = night ? Math.round(glow * 255) : 0
     const dies = domainDieTable(store.width)[domain]
@@ -192,6 +217,31 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       }
       atlas.flush(nowMs)
     },
+    setHighlight(store, sbs) {
+      if (hl.length !== store.superblocks) hl = new Uint8Array(store.superblocks)
+      const was = hlOn
+      hlOn = sbs !== null
+      if (was !== hlOn) {
+        hl.fill(0)
+        if (sbs) for (const sb of sbs) hl[sb] = 1
+        hlList = sbs ? [...sbs] : []
+        view.repaintAll(store)
+        return
+      }
+      if (!sbs) return
+      // repaint only the blocks that joined or left the set
+      const old = hlList
+      for (const sb of old) hl[sb] = 0
+      for (const sb of sbs) hl[sb] = 1
+      let changed = false
+      for (const sb of [...old, ...sbs]) {
+        if (flashing.has(sb)) continue
+        paint(store, sb)
+        changed = true
+      }
+      hlList = [...sbs]
+      if (changed) atlas.touch()
+    },
     repaintAll(store) {
       refreshWearRange(store)
       syncSeen(store)
@@ -209,6 +259,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       openC = rgb(p.kvTail)
       free = rgb(p.free)
       wearWeights = rgb(WEAR_WEIGHTS[mode])
+      followC = rgb(p.follow)
       RAMP = WEAR_RAMP[mode]
     },
   }

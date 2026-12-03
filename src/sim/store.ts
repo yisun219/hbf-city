@@ -190,6 +190,8 @@ export interface Store {
   /** Background reclamation (delayed policies). Returns erases performed. */
   reclaim(now: number): number
   pagesOf(req: number): number
+  /** call `fn` once per run of request `req`: its pages in superblock `sb` */
+  runsOf(req: number, fn: (sb: number, pages: number) => void): void
   clearDirty(): void
   /** for tests: verify every internal invariant */
   check(): void
@@ -685,6 +687,9 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     invalidate,
     reclaim,
     pagesOf,
+    runsOf(req, fn) {
+      for (let r = reqHead.get(req) ?? -1; r >= 0; r = nextR[r]) fn(runSb[r], runPages[r])
+    },
     clearDirty() {
       for (let i = 0; i < dirtyCount; i++) isDirty[dirty[i]] = 0
       dirtyCount = 0

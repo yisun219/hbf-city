@@ -39,7 +39,17 @@ has been erased.
   each number. **A model · how much to trust it** lists what is simplified.
 - The scenario card on the left picks the model, workload, allocation policy,
   interleave width and load; the Live panel on the right shows serving,
-  traffic, capacity and endurance as the simulation runs.
+  traffic, capacity and endurance as the simulation runs, each with a
+  sparkline of the run so far. **CSV** downloads every metric over time.
+- **Compare** runs a second allocation policy on the same requests (same seed
+  and load) and lists both side by side, with both trends on one scale;
+  **Show B** swaps which one the 3D view draws.
+- **Follow a session** picks a busy session and lights up the blocks that hold
+  its KV, dimming the rest; its card shows the turn it is on, its context, and
+  for each block how many pages are its own, other sessions’ valid pages,
+  invalid or unwritten. **Find** pulls out its die.
+- **Share** copies a link with the scenario, the comparison, the view and the
+  simulated time; the page replays that much time when the link opens.
 - Works best in a desktop browser with WebGL 2. Phones get a compact layout.
 
 ## Controls
@@ -82,7 +92,8 @@ URL parameters, for links and screenshots: `lang=en|zh`,
 `die=0..15`, `select=<component id>`, `focus=<component id>`, `scale=1..12`,
 `labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3`,
 `workload=toC|toB|coding|thinking`,
-`policy=arrival|hbflex-pack|hbflex|greedy|flashaccel`, `width=1|4|16`,
+`policy=arrival|hbflex-pack|hbflex|greedy|flashaccel`, `compare=<policy>`,
+`width=1|4|16`,
 `load=<multiplier>`, `speed=<sim s per s>`, `play=0|1`,
 `skip=<hours to simulate before the first frame>`, `blocks=state|wear`,
 `tour=1..8`, and `settle=1` to skip animations. A link's `lang` and `theme`
@@ -173,7 +184,9 @@ Simplifications that matter:
 ## Colours
 
 Colour always means something. Blocks: weights amber, valid KV blue, KV still
-being written light blue, invalid KV pink, free grey. Structure: compute
+being written light blue, invalid KV pink, free grey; a followed session's
+blocks white in dark mode and near-black in light mode, with every other block
+dimmed, so they stand out by lightness alone. Structure: compute
 violet, SRAM green, UCIe and other links copper-orange, signal TSVs steel,
 power TSVs copper. An erase flashes the erased block row red for a moment.
 Wear is a single orange ramp (light to dark in light mode, dark to bright in

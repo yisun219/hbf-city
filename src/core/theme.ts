@@ -15,7 +15,8 @@ import type { ThemeMode } from './types'
  *
  * Colour is semantic everywhere and is never reused for decoration:
  *   weights amber · valid KV blue · KV being written light blue ·
- *   invalid KV pink · free grey · SRAM green · compute violet ·
+ *   invalid KV pink · free grey · a followed session's blocks white by
+ *   night and near-black by day, with every other block dimmed · SRAM green · compute violet ·
  *   UCIe and other links copper-orange · signal TSVs steel · power TSVs
  *   copper · controllers violet-grey
  * The block-state colours were checked with a colour-vision validator in
@@ -52,6 +53,8 @@ export interface Palette {
   kvTail: number
   invalid: number
   free: number
+  /** blocks of the followed session: the brightest (night) or darkest (day) block, so it reads by value alone */
+  follow: number
   sram: number
   compute: number
   computeDim: number
@@ -93,6 +96,7 @@ export const PALETTES: Record<ThemeMode, Palette> = {
     kvTail: 0x86bbf8,
     invalid: 0xe07aa8,
     free: 0x1c2433,
+    follow: 0xf6f9ff,
     sram: 0x22a477,
     compute: 0x8f84ea,
     computeDim: 0x1d1e38,
@@ -132,6 +136,7 @@ export const PALETTES: Record<ThemeMode, Palette> = {
     kvTail: 0x7fb3f2,
     invalid: 0xe87ba4,
     free: 0xc3c8cf,
+    follow: 0x101824,
     sram: 0x1baf7a,
     compute: 0x6250d6,
     computeDim: 0x6d7392,

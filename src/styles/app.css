@@ -1377,3 +1377,220 @@ button {
   font-size: 11px;
   color: var(--ink-faint);
 }
+
+/* ---------------------------------------------------------------- sparklines and history */
+.spark {
+  display: block;
+  margin-left: auto;
+  flex: 0 0 auto;
+  width: 52px;
+  height: 16px;
+  overflow: visible;
+}
+
+.spark__line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark__line--b {
+  stroke: var(--ink-faint);
+  stroke-dasharray: 3 2;
+}
+
+.spark__area {
+  fill: var(--accent);
+  opacity: 0.12;
+  stroke: none;
+}
+
+.caphist {
+  display: block;
+  width: 100%;
+  height: 22px;
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+/* ---------------------------------------------------------------- policy comparison */
+.cmp__keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+.cmp__key {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+}
+
+.cmp__name {
+  font-weight: 500;
+}
+
+.cmp__swatch {
+  display: inline-block;
+  width: 16px;
+  height: 0;
+  border-top: 2px solid var(--accent);
+}
+
+.cmp__swatch--b {
+  border-top: 2px dashed var(--ink-faint);
+}
+
+.cmp {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+}
+
+.cmp__h {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-faint);
+  text-align: right;
+}
+
+.cmp__lab {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  color: var(--ink-dim);
+}
+
+.cmp__lab .cmp__name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmp__v {
+  min-width: 58px;
+  font-family: var(--f-mono);
+  font-size: 11.5px;
+  text-align: right;
+  white-space: nowrap;
+  color: var(--ink);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.cmp__v[data-better='true'] {
+  font-weight: 700;
+  background: var(--raise);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.spark--cmp {
+  width: 100%;
+  height: 12px;
+  margin: 0;
+}
+
+.cmp__behind {
+  color: var(--warn);
+}
+
+/* ---------------------------------------------------------------- followed session */
+.fol__head {
+  margin: 0 0 2px;
+  font-weight: 700;
+  font-size: 12.5px;
+}
+
+.fol__status {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+.fol__status[data-status='evicted'] {
+  color: var(--warn);
+}
+
+.fol__facts {
+  margin: 0 0 6px;
+}
+
+.fol__share {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.fol__blocks {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(26px, 1fr));
+  gap: 4px 3px;
+}
+
+.fol__blk {
+  display: grid;
+  gap: 1px;
+  justify-items: center;
+  cursor: default;
+}
+
+.fol__bar {
+  display: flex;
+  flex-direction: column-reverse;
+  width: 100%;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.fol__blk--open .fol__bar {
+  border-color: var(--c-kvTail);
+  border-style: dashed;
+}
+
+.fol__bar i {
+  display: block;
+  flex-basis: 0;
+  min-height: 0;
+}
+
+.fol__mine {
+  background: var(--c-follow);
+}
+
+.fol__other {
+  background: var(--c-kv);
+}
+
+.fol__inv {
+  background: var(--c-invalid);
+}
+
+.fol__free {
+  background: var(--c-free);
+}
+
+.fol__id {
+  font-family: var(--f-mono);
+  font-size: 9.5px;
+  color: var(--ink-faint);
+}
+
+.fol__more {
+  margin: 4px 0 0;
+}
+
+.blocktip__mine {
+  font-weight: 700;
+}

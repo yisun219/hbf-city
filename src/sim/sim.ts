@@ -1,8 +1,10 @@
 import { GPU_COMPUTE, HBF } from '../core/hbf-spec'
 import { MODELS, activeBytesPerToken, weightBytesTouched } from './models'
 import type { ModelId, ModelProfile } from './models'
+import { createHistory } from './history'
+import type { History, Sample } from './history'
 import { LABEL_WINDOW, createStore } from './store'
-import type { InterleaveWidth, PolicyId, Store } from './store'
+import type { InterleaveWidth, PolicyId, SbState, Store } from './store'
 import { TRACES, makeRng, nextArrival, planSession, sampleQuantiles } from './workload'
 import type { SessionPlan, TraceStats, WorkloadId } from './workload'
 
@@ -190,6 +192,8 @@ interface Session {
   /** requests that own KV pages */
   reqs: number[]
   running: number
+  /** times its KV was evicted */
+  evictions: number
 }
 
 const enum RState {
@@ -248,6 +252,44 @@ export interface WearStats {
   lifeSeconds: number
 }
 
+/** One block holding pages of a followed session. */
+export interface FollowBlock {
+  sb: number
+  /** the session's stripe-pages in it */
+  mine: number
+  valid: number
+  written: number
+  state: SbState
+}
+
+/** What a followed session is doing and where its KV lies. */
+export interface FollowInfo {
+  id: number
+  domain: number
+  /** HBFlex lifetime label: the 10-minute window its first turn arrived in */
+  label: number
+  start: number
+  /** turns issued so far, of `turns` */
+  turn: number
+  turns: number
+  /** running: a turn is queued, prefilling or decoding; idle: resident, waiting
+   *  for its next turn; done: resident, no turns left; evicted: KV gone */
+  status: 'running' | 'idle' | 'done' | 'evicted'
+  /** while running: where its current turn is, and the tokens that step has left */
+  phase: 'queued' | 'prefill' | 'decode' | null
+  left: number
+  /** when the next turn arrives (idle or evicted with turns left), else NaN */
+  nextAt: number
+  ctxTokens: number
+  /** stripe-pages programmed in flash */
+  kvPages: number
+  /** KV still in base-die SRAM */
+  sramBytes: number
+  evictions: number
+  /** blocks holding its pages, most pages first */
+  blocks: FollowBlock[]
+}
+
 export interface Sim {
   readonly options: SimOptions
   readonly model: ModelProfile
@@ -265,6 +307,8 @@ export interface Sim {
   step(dtWall: number, speed: number, budgetMs?: number): void
   /** advance exactly `seconds` of simulated time (tests) */
   run(seconds: number): void
+  /** advance toward `target` seconds for at most `budgetMs` of wall time (a compared run keeping pace) */
+  catchUp(target: number, budgetMs: number): void
   waf(): number
   turnovers(): number
   /**
@@ -276,6 +320,12 @@ export interface Sim {
   capacity(): { valid: number; reclaimable: number; open: number; free: number }
   wear(): WearStats
   logicalBytes(): number
+  /** the Live panel's metrics over time */
+  readonly history: History
+  /** follow a session: `id`, or with no id the busiest running one other than the last few followed; returns its id */
+  follow(id?: number): number | null
+  unfollow(): void
+  followInfo(): FollowInfo | null
 }
 
 export function createSim(opts: Partial<SimOptions> = {}): Sim {
@@ -332,6 +382,12 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     for (let i = 0; i < WEAR_TOP; i++) sum += topBuf[i]
     return sum / WEAR_TOP
   }
+
+  /** every session with turns left or KV resident; dropped when neither */
+  const sessions = new Map<number, Session>()
+  let followed: Session | null = null
+  const recentFollow: number[] = []
+  const history = createHistory()
 
   const heap: Arrival[] = []
   const waiting: Request[] = []
@@ -413,7 +469,9 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
         resident: true,
         reqs: [],
         running: 0,
+        evictions: 0,
       }
+      sessions.set(s.id, s)
       domainCursor = (domainCursor + 1) % domains
       heapPush({ t: nextRoot, s, turn: 0 })
       nextRoot += nextArrival(rootRate, rng)
@@ -428,6 +486,9 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       const turn = s.plan.turns[a.turn]
       if (waiting.length >= MAX_QUEUE) {
         dropped++
+        // a turned-away turn ends its session: nothing schedules the turns after it
+        s.next = s.plan.turns.length
+        if (!s.resident) sessions.delete(s.id)
         continue
       }
       // A follow-up reuses the session's KV if it is still resident;
@@ -493,7 +554,9 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       for (const r of stalled) if (r.s === s) r.pend = 0
       s.reqs.length = 0
       s.resident = false
+      s.evictions++
       lru.delete(id)
+      if (s.next >= s.plan.turns.length) sessions.delete(id)
     }
     if (stalled.length) stalled = stalled.filter((r) => r.pend > 0)
   }
@@ -661,11 +724,134 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
         // idle: jump to the next arrival
         const next = Math.min(nextRoot, heap.length ? heap[0].t : Infinity)
         now = Math.min(target, Math.max(now, next))
+        history.record(now, sample)
         if (now >= target) break
         continue
       }
       iterate(Math.max(1e-6, (target - now) / 6))
       sampleWear()
+      history.record(now, sample)
+    }
+  }
+
+  function capacity(): { valid: number; reclaimable: number; open: number; free: number } {
+    let freePages = 0
+    for (let d = 0; d < domains; d++) freePages += store.freeCount(d) * store.pagesPerSuperblock
+    const valid = store.stats.validPages / store.kvPages
+    const open = store.openTailPages() / store.kvPages
+    const free = freePages / store.kvPages
+    return { valid, reclaimable: Math.max(0, 1 - valid - open - free), open, free }
+  }
+
+  function waf(): number {
+    return logical > 0 ? ((store.stats.hostPages + store.stats.gcPages) * stripe) / logical : 1
+  }
+
+  function sample(): Sample {
+    const c = capacity()
+    let sram = 0
+    for (const r of running) sram += r.pend
+    return {
+      tpot: metrics.tpot,
+      ttft: metrics.ttft,
+      outputTokPerSec: metrics.outputTokPerSec,
+      completedPerSec: metrics.completedPerSec,
+      batch: running.length,
+      queue: waiting.length,
+      dropped,
+      readBps: metrics.readBps,
+      kvWriteBps: metrics.kvWriteBps,
+      gcBps: metrics.gcBps,
+      eraseRowsPerSec: metrics.erasesPerSec * o.width,
+      validShare: c.valid,
+      reclaimableShare: c.reclaimable,
+      openShare: c.open,
+      freeShare: c.free,
+      waf: waf(),
+      turnovers: (store.stats.hostPages + store.stats.gcPages) / store.kvPages,
+      wearMean: store.stats.erases / Math.max(1, store.kvSuperblocks),
+      wearMax: store.stats.maxErase,
+    }
+  }
+
+  function pickSession(): Session | null {
+    let best: Session | null = null
+    let bestScore = -1
+    const consider = (s: Session) => {
+      if (recentFollow.includes(s.id) || !s.resident) return
+      // a session with many turns ahead stays interesting longest; then the longest context
+      const score = (s.plan.turns.length - s.next) * 1e7 + s.ctx
+      if (score > bestScore) {
+        bestScore = score
+        best = s
+      }
+    }
+    for (const r of running) consider(r.s)
+    if (!best) for (const s of lru.values()) consider(s)
+    if (!best && recentFollow.length) {
+      recentFollow.length = 0
+      return pickSession()
+    }
+    return best
+  }
+
+  function followInfo(): FollowInfo | null {
+    const s = followed
+    if (!s) return null
+    let ctx = s.ctx
+    let sramBytes = 0
+    let phase: FollowInfo['phase'] = null
+    let left = 0
+    for (const r of running) {
+      if (r.s !== s) continue
+      ctx = Math.max(ctx, r.ctx)
+      sramBytes += r.pend
+      phase = r.state === RState.Prefill ? 'prefill' : 'decode'
+      left = r.state === RState.Prefill ? r.prefill : r.out
+    }
+    if (!phase) {
+      for (const r of waiting) {
+        if (r.s !== s) continue
+        phase = 'queued'
+        left = r.prefill
+      }
+    }
+    for (const r of stalled) if (r.s === s) sramBytes += r.pend
+    const more = s.next < s.plan.turns.length
+    let nextAt = NaN
+    if (s.running === 0 && more) {
+      for (const a of heap) if (a.s === s && !(a.t >= nextAt)) nextAt = a.t
+    }
+    const perSb = new Map<number, number>()
+    let kvPages = 0
+    for (const req of s.reqs) {
+      store.runsOf(req, (sb, pages) => {
+        perSb.set(sb, (perSb.get(sb) ?? 0) + pages)
+        kvPages += pages
+      })
+    }
+    const blocks: FollowBlock[] = []
+    for (const [sb, mine] of perSb) {
+      blocks.push({ sb, mine, valid: store.valid[sb], written: store.written[sb], state: store.state[sb] as SbState })
+    }
+    blocks.sort((a, b) => b.mine - a.mine || a.sb - b.sb)
+    const status = s.running > 0 ? 'running' : !s.resident ? 'evicted' : more ? 'idle' : 'done'
+    return {
+      id: s.id,
+      domain: s.domain,
+      label: s.label,
+      start: s.start,
+      turn: s.next,
+      turns: s.plan.turns.length,
+      status,
+      phase,
+      left,
+      nextAt,
+      ctxTokens: status === 'evicted' ? 0 : ctx,
+      kvPages,
+      sramBytes,
+      evictions: s.evictions,
+      blocks,
     }
   }
 
@@ -718,20 +904,16 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       advanceTo(now + seconds, 0)
       refreshGauges()
     },
-    waf() {
-      return logical > 0 ? ((store.stats.hostPages + store.stats.gcPages) * stripe) / logical : 1
+    catchUp(target, budgetMs) {
+      if (target <= now) return
+      advanceTo(target, performance.now() + budgetMs)
+      refreshGauges()
     },
+    waf,
     turnovers() {
       return (store.stats.hostPages + store.stats.gcPages) / store.kvPages
     },
-    capacity() {
-      let freePages = 0
-      for (let d = 0; d < domains; d++) freePages += store.freeCount(d) * store.pagesPerSuperblock
-      const valid = store.stats.validPages / store.kvPages
-      const open = store.openTailPages() / store.kvPages
-      const free = freePages / store.kvPages
-      return { valid, reclaimable: Math.max(0, 1 - valid - open - free), open, free }
-    },
+    capacity,
     wear() {
       const mean = store.stats.erases / Math.max(1, store.kvSuperblocks)
       const max = store.stats.maxErase
@@ -745,6 +927,19 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     logicalBytes() {
       return logical
     },
+    history,
+    follow(id) {
+      const s = id === undefined ? pickSession() : (sessions.get(id) ?? null)
+      if (!s) return null
+      followed = s
+      recentFollow.push(s.id)
+      if (recentFollow.length > 12) recentFollow.shift()
+      return s.id
+    },
+    unfollow() {
+      followed = null
+    },
+    followInfo,
   }
 }
 

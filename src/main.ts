@@ -15,9 +15,10 @@ import { createBlockTip } from './ui/block-tip'
 import { createRenderer } from './engine/renderer'
 import { MODELS } from './sim/models'
 import type { ModelId } from './sim/models'
+import { SERIES, SERIES_UNITS } from './sim/history'
 import { createSim, suggestedLoad } from './sim/sim'
-import type { Sim } from './sim/sim'
-import { BLOCKS, POLICIES, SbState, WIDTHS } from './sim/store'
+import type { FollowInfo, Sim } from './sim/sim'
+import { BLOCKS, POLICIES, SbState, WIDTHS, domainDies } from './sim/store'
 import type { InterleaveWidth, PolicyId } from './sim/store'
 import { TRACES } from './sim/workload'
 import type { WorkloadId } from './sim/workload'
@@ -28,6 +29,7 @@ import { createInspector } from './ui/panel'
 import type { Inspector } from './ui/panel'
 import { SPEEDS, createSimPanel } from './ui/sim-panel'
 import type { Scenario, SimPanel } from './ui/sim-panel'
+import { shareUrl, writeScenario } from './ui/share'
 import { createTour } from './ui/tour'
 import type { Tour } from './ui/tour'
 import { createActivity } from './world/activity'
@@ -53,6 +55,7 @@ import { createSky } from './world/sky'
  *   open=0..1    die=0..15   scale=1..12   labels=0|1   select=<id>  focus=<id>
  *   model=deepseek-v3|qwen3-235b|hunyuan3   workload=toC|toB|coding|thinking
  *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel   width=1|4|16
+ *   compare=<a second policy, run on the same requests>
  *   load=<x suggested>   speed=<sim s per s>
  *   play=0|1   skip=<hours simulated before the first frame>   blocks=state|wear
  *   tour=<stop 1..8>   settle=1 jumps animations to their targets
@@ -217,10 +220,14 @@ async function boot(): Promise<void> {
   let playing = params.get('play') !== '0'
   let load = 0
   let sim: Sim = makeSim(scenario)
+  let compare: PolicyId | null = pick<PolicyId | ''>('compare', policyIds, '') || null
+  if (compare === scenario.policy) compare = null
+  /** the compared run: the same requests (same seed and load) under another policy; drawn only as numbers */
+  let simB: Sim | null = compare ? makeSim(scenario, compare) : null
 
-  function makeSim(s: Scenario): Sim {
+  function makeSim(s: Scenario, policy: PolicyId = s.policy): Sim {
     load = Math.min(1.5, suggestedLoad(s.model, s.workload, s.width) * s.loadScale)
-    return createSim({ model: s.model, workload: s.workload, policy: s.policy, width: s.width, load, seed: 7 })
+    return createSim({ model: s.model, workload: s.workload, policy, width: s.width, load, seed: 7 })
   }
 
   themed((mode, palette) => {
@@ -232,6 +239,7 @@ async function boot(): Promise<void> {
   if (skipHours > 0) {
     await progress(88, t('boot.skip', { h: skipHours }))
     sim.run(skipHours * 3600)
+    simB?.run(skipHours * 3600)
     simView.repaintAll(sim.store)
   }
 
@@ -260,6 +268,7 @@ async function boot(): Promise<void> {
         valid: store.valid[sb],
         erases: store.erase[sb],
         width: w,
+        mine: followMine.get(sb),
       })
     },
   })
@@ -320,25 +329,48 @@ async function boot(): Promise<void> {
     return { target: [center.x, center.y, center.z], distance, dir }
   }
 
+  /** frames drawn so far */
+  let frameNo = 0
   /** A delayed flight still waiting to start; any newer camera move cancels it. */
   let flyTimer = 0
   function cancelFlight(): void {
     if (flyTimer) window.clearTimeout(flyTimer)
     flyTimer = 0
   }
+  /** The stack around `def` has finished opening, sliding out a die or lifting its cores, so its bounds are final. */
+  function staged(def: ComponentDef): boolean {
+    if (Math.abs(state.verticalScale - state.verticalScaleTarget) > 0.02) return false
+    if (def.stack === undefined) return true
+    const s = def.stack
+    const goal = state.liftedDieTarget[s] !== -1 ? 1 : 0
+    return (
+      Math.abs(state.explode[s] - state.explodeTarget[s]) < 0.01 &&
+      state.liftedDie[s] === state.liftedDieTarget[s] &&
+      Math.abs(state.lift[s] - goal) < 0.01
+    )
+  }
   function flyToId(id: string): void {
     const def = registry.get(id)
     if (!def) return
     cancelFlight()
-    // let a die, the base or an opening stack finish moving before framing it
-    const wait = def.die !== undefined || BASE_PARTS.has(def.doc) || def.doc === 'tsv' || def.doc === 'tsvPower' ? 650 : 0
+    // A die slides out, the base is uncovered or a stack opens first: frame the
+    // part where it ends up, once it has stopped moving. The limit counts frames,
+    // not seconds: a deep link asks before the first frame, and those are slow.
+    const moves = def.die !== undefined || BASE_PARTS.has(def.doc) || def.doc === 'tsv' || def.doc === 'tsvPower'
     if (settleMode) rig.flyTo(focusFor(def), 0.001)
-    else if (wait === 0) rig.flyTo(focusFor(def))
-    else
-      flyTimer = window.setTimeout(() => {
+    else if (!moves) rig.flyTo(focusFor(def))
+    else {
+      const until = frameNo + 240
+      const poll = () => {
         flyTimer = 0
+        if (!staged(def) && frameNo < until) {
+          flyTimer = window.setTimeout(poll, 60)
+          return
+        }
         rig.flyTo(focusFor(def))
-      }, wait)
+      }
+      flyTimer = window.setTimeout(poll, 60)
+    }
   }
   const home = () => {
     cancelFlight()
@@ -506,13 +538,127 @@ async function boot(): Promise<void> {
     simView.repaintAll(sim.store)
   }
 
+  /** keep the scenario in the address bar, so a reload keeps it */
+  function syncUrl(): void {
+    const u = new URL(location.href)
+    writeScenario(u.searchParams, scenario, compare)
+    window.history.replaceState(null, '', u)
+  }
+
   function setScenario(s: Scenario): void {
     scenario = s
     sim = makeSim(s)
+    if (compare === s.policy) compare = null
+    simB = compare ? makeSim(s, compare) : null
+    clearFollow()
     activity.reset()
     simView.repaintAll(sim.store)
-    panel.sync()
+    panel.sync(compare)
     inspector.show(selected)
+    syncUrl()
+  }
+
+  function setCompare(p: PolicyId | null): void {
+    compare = p === scenario.policy ? null : p
+    // the new run starts from t = 0 and catches up with the shown one
+    simB = compare ? makeSim(scenario, compare) : null
+    panel.sync(compare)
+    syncUrl()
+  }
+
+  /** Lag the compared run may have before the shown one waits for it. */
+  const cmpTolerance = () => Math.max(5, speed * 0.5)
+
+  function swapCompare(): void {
+    if (!simB || !compare) return
+    if (simB.now < sim.now - cmpTolerance()) {
+      bus.emit('toast', { text: t('toast.cmpBehind'), kind: 'warn' })
+      return
+    }
+    const shown = sim
+    sim = simB
+    simB = shown
+    const p = scenario.policy
+    scenario = { ...scenario, policy: compare }
+    compare = p
+    clearFollow()
+    activity.reset()
+    activity.resync(sim)
+    simView.repaintAll(sim.store)
+    panel.sync(compare)
+    inspector.show(selected)
+    syncUrl()
+  }
+
+  /* ---- a followed session ------------------------------------------------------- */
+  let follow: FollowInfo | null = null
+  /** the followed session's pages per superblock, for the block tip */
+  const followMine = new Map<number, number>()
+  function refreshFollow(): void {
+    follow = sim.followInfo()
+    followMine.clear()
+    if (follow) for (const b of follow.blocks) followMine.set(b.sb, b.mine)
+    simView.setHighlight(sim.store, follow && follow.blocks.length ? follow.blocks.map((b) => b.sb) : null)
+  }
+  function clearFollow(): void {
+    sim.unfollow()
+    simB?.unfollow()
+    follow = null
+    followMine.clear()
+    simView.setHighlight(sim.store, null)
+  }
+  function locateFollow(): void {
+    if (!follow) return
+    const g = domainDies(sim.store.width, follow.domain)[0]
+    peek(`stack.${Math.floor(g / HBF.diesPerStack)}.die.${g % HBF.diesPerStack}`)
+  }
+  function startFollow(): void {
+    if (sim.follow() === null) {
+      bus.emit('toast', { text: t('toast.noSession'), kind: 'warn' })
+      return
+    }
+    refreshFollow()
+    if (simView.mode !== 'state') setView('state')
+    locateFollow()
+  }
+
+  /* ---- share link and CSV --------------------------------------------------------- */
+  async function share(): Promise<void> {
+    const url = shareUrl(location.href, {
+      lang: lang(),
+      theme: themeMode(),
+      scenario,
+      compare,
+      blocks: simView.mode,
+      speed,
+      now: sim.now,
+      selected,
+    })
+    try {
+      await navigator.clipboard.writeText(url)
+      bus.emit('toast', { text: t('toast.shared', { t: sim.now >= 60 ? t('toast.sharedAt', { h: (Math.min(72 * 3600, sim.now) / 3600).toFixed(1) }) : '' }), kind: 'good', ms: 2600 })
+    } catch {
+      // no clipboard (an insecure origin or a denied permission): show the link to copy by hand
+      window.prompt(t('share.prompt'), url)
+    }
+  }
+
+  function exportCsv(): void {
+    const head = ['model', 'workload', 'policy', 'interleave_dies', 'load_req_per_s', 'time_s', ...SERIES.map((k) => `${k} (${SERIES_UNITS[k]})`)]
+    const lines = [head.join(',')]
+    for (const x of simB ? [sim, simB] : [sim]) {
+      const h = x.history
+      const fixed = [x.options.model, x.options.workload, x.store.policy, x.store.width, (x.trace.reqPerSec * x.options.load).toFixed(4)]
+      for (let i = 0; i < h.n; i++) {
+        lines.push([...fixed, h.time(i), ...SERIES.map((k) => +h.value(k, i).toPrecision(6))].join(','))
+      }
+    }
+    const name = `hbf-city_${scenario.model}_${scenario.workload}_w${scenario.width}_${scenario.policy}${compare ? `_vs_${compare}` : ''}.csv`
+    const a = el('a', { href: URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' })), download: name })
+    document.body.append(a)
+    a.click()
+    a.remove()
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 1000)
   }
 
   /**
@@ -538,7 +684,11 @@ async function boot(): Promise<void> {
     const slice = () => {
       if (s !== sim) return
       const t0 = performance.now()
-      while (s.now < skipTarget && performance.now() - t0 < 30) s.run(Math.min(600, skipTarget - s.now))
+      while (s.now < skipTarget && performance.now() - t0 < 30) {
+        s.run(Math.min(600, skipTarget - s.now))
+        // the compared run keeps pace, within what is left of the slice
+        simB?.catchUp(s.now, Math.max(1, 30 - (performance.now() - t0)))
+      }
       simView.update(s.store, performance.now())
       // a skip's traffic is not one frame's traffic: keep it out of the die glow
       activity.resync(s)
@@ -590,6 +740,7 @@ async function boot(): Promise<void> {
       toggleLang: () => setLang(lang() === 'zh' ? 'en' : 'zh'),
       focusStack,
       tour: () => tour.start(),
+      share: () => void share(),
     })
     panel = createSimPanel(hud.bottom, hud.leftCol, hud.rightCol, scenario, {
       togglePlay: () => {
@@ -602,9 +753,15 @@ async function boot(): Promise<void> {
       setScenario,
       skip,
       setView,
+      setCompare,
+      swapCompare,
+      exportCsv,
+      follow: startFollow,
+      unfollow: clearFollow,
+      locateFollow,
     })
     panel.setView(simView.mode)
-    panel.sync()
+    panel.sync(compare)
     inspector = createInspector(hudRoot, registry, bus)
     inspector.setExtra(blockStats)
     inspector.onFocus((id) => flyToId(id))
@@ -741,6 +898,9 @@ async function boot(): Promise<void> {
     get sim() {
       return sim
     },
+    get simB() {
+      return simB
+    },
   }
 
   await progress(100, t('boot.ready'))
@@ -755,6 +915,7 @@ async function boot(): Promise<void> {
   let lastPanel = 0
   let lastLive = 0
   function frame(now: number): void {
+    frameNo++
     const dt = Math.min(0.1, Math.max(0, (now - last) / 1000))
     last = now
     if (Math.abs(state.verticalScale - state.verticalScaleTarget) > 1e-3) {
@@ -762,7 +923,13 @@ async function boot(): Promise<void> {
     } else state.verticalScale = state.verticalScaleTarget
 
     const before = sim.now
-    if (playing) sim.step(dt, speed)
+    // the compared run stays within a moment of the shown one; the shown one waits while it catches up
+    const behind = simB !== null && simB.now < sim.now - cmpTolerance()
+    if (behind) simB!.catchUp(sim.now, 14)
+    else {
+      if (playing) sim.step(dt, speed)
+      simB?.catchUp(sim.now, 10)
+    }
     const simDt = sim.now - before
     activity.update(sim, simDt, dt)
     simView.update(sim.store, now)
@@ -771,7 +938,8 @@ async function boot(): Promise<void> {
     gpu.setActivity(activity.compute, activity.readMean)
     if (now - lastPanel > 200) {
       lastPanel = now
-      panel.update(sim, playing, speed, load, simView.wearRange)
+      refreshFollow()
+      panel.update(sim, playing, speed, load, simView.wearRange, { cmp: simB, cmpBehind: simB !== null && simB.now < sim.now - cmpTolerance(), follow })
       // the selected die's statistics and the block under a resting cursor are live too
       if (now - lastLive > 1000) {
         lastLive = now

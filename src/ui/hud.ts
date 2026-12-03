@@ -28,6 +28,8 @@ export interface HudActions {
   toggleLang(): void
   focusStack(s: number): void
   tour(): void
+  /** copy a link to what is on screen */
+  share(): void
 }
 
 export interface Hud {
@@ -104,6 +106,7 @@ export function createHud(root: HTMLElement, state: SceneState, bus: Bus, act: H
       scaleBtn,
       button(t('tb.overview'), t('tb.overview.title'), act.overview),
       button(t('tb.home'), t('tb.home.title'), act.home),
+      button(t('tb.share'), t('tb.share.title'), act.share),
       button(t('tb.lang'), t('tb.lang.title'), act.toggleLang, 'btn--lang'),
     ),
   )

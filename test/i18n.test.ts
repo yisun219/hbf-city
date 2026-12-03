@@ -34,6 +34,10 @@ describe('translations', () => {
       used.add(`place.${sp.place}`).add(`reclaim.${sp.reclaim}`).add(sp.group)
     }
     for (const v of SPEEDS) used.add(`speed.${v}`).add(`speed.${v}.title`)
+    for (const k of ['shared', 'label', 'session']) used.add(`fol.note.${k}`)
+    for (const k of ['queued', 'prefill', 'decode']) used.add(`fol.phase.${k}`)
+    used.add('fol.blk').add('fol.blk.open')
+    for (const k of ['waf', 'gc', 'erases', 'wear', 'life', 'valid', 'open', 'tpot', 'tok', 'dropped']) used.add(`cmp.${k}`).add(`cmp.${k}.title`)
     for (const k of ['phy', 'ctrl', 'sram', 'landing', 'debug']) used.add(`comp.${k}.name`).add(`comp.${k}.role`)
     for (const s of ['west', 'east']) used.add(`side.${s}`)
     for (const k of ['tpot', 'ttft', 'decode', 'reqs', 'reads', 'writes', 'gc', 'erases', 'waf', 'turn', 'wear', 'life']) {
