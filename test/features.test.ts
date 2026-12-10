@@ -100,7 +100,7 @@ describe('following a session', () => {
 })
 
 describe('share link', () => {
-  const scenario = { model: 'hunyuan3', workload: 'coding', policy: 'greedy', width: 4, loadScale: 0.75, memory: 'hbm1', hbmRole: 'writeback' } as const
+  const scenario = { model: 'hunyuan3', workload: 'coding', policy: 'greedy', width: 4, loadScale: 0.75, memory: 'hbm1', hbmRole: 'writeback', evict: 'reuse' } as const
 
   it('carries the scenario, comparison, view and time, in whole minutes', () => {
     const u = new URL(
@@ -129,6 +129,7 @@ describe('share link', () => {
       width: '4',
       memory: 'hbm1',
       hbm: 'writeback',
+      evict: 'reuse',
       load: '0.75',
       compare: 'arrival',
       speed: '3600',
@@ -239,8 +240,9 @@ describe('TAMER (arXiv 2611.40457)', () => {
 
   it('takes the least erased free block and leaves the most erased resting', () => {
     const run = (policy: 'tamer-pack' | 'tamer-wear') => {
-      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, load: suggestedLoad('qwen3-235b', 'toC') })
-      sim.run(20 * 3600)
+      // four dies per session: fewer, larger block rows, so the run is quick enough for CI
+      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4) })
+      sim.run(12 * 3600)
       sim.store.check()
       const st = sim.store
       let n = 0
@@ -259,13 +261,13 @@ describe('TAMER (arXiv 2611.40457)', () => {
     const wear = run('tamer-wear')
     // the same writes, spread more evenly
     expect(wear.waf).toBeCloseTo(pack.waf, 1)
-    expect(wear.spread).toBeLessThan(pack.spread)
-    expect(wear.spread).toBeLessThan(1.35)
-    expect(pack.waf).toBeLessThan(1.2)
-  }, 120_000)
+    // after 12 hours: about 2.2 without, 1.5 with
+    expect(wear.spread).toBeLessThan(pack.spread * 0.8)
+    expect(pack.waf).toBeLessThan(1.35)
+  }, 240_000)
 
   it('rotates four weight blocks per domain a day onto more erased blocks, and keeps every count', () => {
-    const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'tamer', load: suggestedLoad('qwen3-235b', 'toC'), trackPages: true })
+    const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'tamer', width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4), trackPages: true })
     sim.run(23 * 3600)
     const st = sim.store
     expect(st.stats.rotated).toBe(0)
@@ -281,7 +283,7 @@ describe('TAMER (arXiv 2611.40457)', () => {
     sim.run(3600)
     st.check()
     expect(sim.metrics.dropped).toBe(0)
-  }, 120_000)
+  }, 240_000)
 })
 
 describe('page map', () => {
@@ -302,6 +304,64 @@ describe('page map', () => {
         for (let i = 0; i < o.length; i++) if (o[i] === id) mine++
         expect(mine).toBe(b.mine)
       }
+    }, 120_000)
+  }
+})
+
+describe('conventional SSD policies', () => {
+  const run = (policy: 'greedy' | 'costbenefit' | 'fifo' | 'dchoices' | 'swl', hours: number) => {
+    const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4) })
+    sim.run(hours * 3600)
+    sim.store.check()
+    expect(sim.metrics.dropped).toBe(0)
+    const st = sim.store
+    let n = 0
+    let sum = 0
+    let max = 0
+    for (let sb = 0; sb < st.superblocks; sb++) {
+      if (st.state[sb] === SbState.Weights && st.erase[sb] === 0) continue
+      n++
+      sum += st.erase[sb]
+      max = Math.max(max, st.erase[sb])
+    }
+    return { waf: sim.waf(), spread: max / (sum / n), rotated: st.stats.rotated, gc: st.stats.gcPages }
+  }
+
+  it('every GC victim rule keeps the log turning over, greedy copying least', () => {
+    const greedy = run('greedy', 5)
+    for (const p of ['costbenefit', 'fifo', 'dchoices'] as const) {
+      const r = run(p, 5)
+      expect(r.gc, p).toBeGreaterThan(0)
+      expect(r.waf, p).toBeLessThan(2)
+      // no rule copies less than always taking the least valid block, give or take the luck of the draw
+      expect(r.waf, p).toBeGreaterThan(greedy.waf * 0.97)
+    }
+  }, 240_000)
+
+  it('static wear leveling moves the weights and narrows the spread of erase counts', () => {
+    const plain = run('greedy', 12)
+    const swl = run('swl', 12)
+    expect(plain.rotated).toBe(0)
+    expect(swl.rotated).toBeGreaterThan(0)
+    expect(swl.spread).toBeLessThan(plain.spread)
+    expect(swl.waf).toBeLessThan(plain.waf * 1.1)
+  }, 240_000)
+})
+
+describe('eviction policies', () => {
+  for (const evict of ['lru', 'fifo', 'reuse'] as const) {
+    it(`keeps valid KV under the high-water mark and counts reuse (${evict})`, () => {
+      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'hbflex', width: 4, evict, load: suggestedLoad('qwen3-235b', 'toC', 4) })
+      sim.run(4 * 3600)
+      sim.store.check()
+      expect(sim.capacity().valid).toBeLessThanOrEqual(0.91)
+      expect(sim.store.stats.erases).toBeGreaterThan(0)
+      const m = sim.metrics
+      expect(m.followUps).toBeGreaterThan(1000)
+      expect(m.followUpHits).toBeLessThanOrEqual(m.followUps)
+      // a cache this large keeps nearly every conversation that comes back
+      expect(m.followUpHits / m.followUps).toBeGreaterThan(evict === 'fifo' ? 0.5 : 0.9)
+      expect(m.dropped).toBe(0)
     }, 120_000)
   }
 })

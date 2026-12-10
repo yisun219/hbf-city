@@ -8,8 +8,8 @@ import type { ModelId } from '../sim/models'
 import type { History, SeriesKey } from '../sim/history'
 import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, domainDies } from '../sim/store'
 import type { InterleaveWidth, PolicyId } from '../sim/store'
-import { HBM_ROLES } from '../sim/sim'
-import type { FollowInfo, HbmRole, Sim } from '../sim/sim'
+import { EVICT_POLICIES, HBM_ROLES } from '../sim/sim'
+import type { EvictPolicy, FollowInfo, HbmRole, Sim } from '../sim/sim'
 import { TRACES } from '../sim/workload'
 import type { WorkloadId } from '../sim/workload'
 import { wearCss } from '../world/sim-view'
@@ -40,6 +40,8 @@ export interface Scenario {
   memory: MemoryId
   /** what the HBM holds in a hybrid package */
   hbmRole: HbmRole
+  /** which idle session is evicted first */
+  evict: EvictPolicy
 }
 
 export const SPEEDS = [1, 60, 600, 3600, 21600] as const
@@ -336,6 +338,11 @@ export function createSimPanel(
     cur.hbmRole = v
     apply()
   })
+  const fEvict = select(t('f.evict'), EVICT_POLICIES.map((e) => ({ value: e, label: t(`evict.${e}`) })), () => cur.evict, (v) => {
+    cur.evict = v
+    apply()
+  })
+  const evictNote = el('p', { class: 'note' })
   const memNote = el('p', { class: 'note' })
   const roleNote = el('p', { class: 'note' })
   const fWidth = select(t('f.interleave'), WIDTHS.map((w) => ({ value: w, label: w === 1 ? t('width.one') : t('width.n', { n: w }) })), () => cur.width, (v) => {
@@ -362,9 +369,11 @@ export function createSimPanel(
       [t('spec.reclaim'), t(`reclaim.${sp.reclaim}`)],
     ]
     // with immediate reclaim there is no victim to choose: eviction names the blocks
-    if (sp.reclaim === 'delayed') rows.push([t('spec.victim'), t(sp.place !== 'tail' ? 'victim.greedy' : sp.wearAware ? 'victim.tamerWear' : 'victim.tamer')])
+    if (sp.reclaim === 'delayed') {
+      rows.push([t('spec.victim'), t(sp.place === 'tail' ? (sp.wearAware ? 'victim.tamerWear' : 'victim.tamer') : `victim.${sp.victim ?? 'greedy'}`)])
+    }
     rows.push([t('spec.take'), t(sp.wearAware ? 'take.wear' : 'take.fifo')])
-    rows.push([t('spec.weights'), t(sp.rotate ? 'weights.rotate' : 'weights.fixed')])
+    rows.push([t('spec.weights'), t(sp.rotate ? 'weights.rotate' : sp.staticWl ? 'weights.static' : 'weights.fixed')])
     policySpec.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
   }
   const loadNote = el('p', { class: 'note' })
@@ -392,6 +401,8 @@ export function createSimPanel(
     fPolicy.root,
     policySpec,
     policyNote,
+    fEvict.root,
+    evictNote,
     fWidth.root,
     el('label', { class: 'row' }, el('span', { class: 'row__lab' }, t('f.load')), loadIn, loadVal),
     loadNote,
@@ -875,6 +886,8 @@ export function createSimPanel(
       fWidth.sync()
       fMemory.sync()
       fRole.sync()
+      fEvict.sync()
+      evictNote.textContent = t(`evict.${cur.evict}.detail`)
       const hybrid = MEMORY[cur.memory].hbmStacks > 0
       fRole.root.hidden = !hybrid
       roleNote.hidden = !hybrid
@@ -921,7 +934,9 @@ export function createSimPanel(
       tl.tpot.set(tpV, tpU, t('sub.batch', { n: x.batch }))
       tl.ttft.set(ttV, ttU, x.queue ? t('sub.queue', { n: x.queue }) : t('sub.noQueue'), x.queue > 200 ? 'warn' : '')
       tl.tokens.set(count(x.outputTokPerSec), 'tok/s', t('sub.prefill', { n: count(x.prefillTokPerSec) }))
-      tl.reqs.set(x.completedPerSec.toFixed(2), '/s', x.dropped ? t('sub.dropped', { n: x.dropped }) : '', x.dropped ? 'bad' : '')
+      // without drops, the caption says how often a follow-up turn found its KV still cached
+      const hit = x.followUps > 0 ? t('sub.hit', { p: ((100 * x.followUpHits) / x.followUps).toFixed(0) }) : ''
+      tl.reqs.set(x.completedPerSec.toFixed(2), '/s', x.dropped ? t('sub.dropped', { n: x.dropped }) : hit, x.dropped ? 'bad' : '')
       const [rdV, rdU] = rate(x.readBps)
       const [wrV, wrU] = rate(x.kvWriteBps)
       const [gcV, gcU] = rate(x.gcBps)

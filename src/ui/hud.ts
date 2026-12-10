@@ -30,6 +30,8 @@ export interface HudActions {
   tour(): void
   /** copy a link to what is on screen */
   share(): void
+  /** open the search box */
+  search(): void
 }
 
 export interface Hud {
@@ -106,6 +108,7 @@ export function createHud(root: HTMLElement, state: SceneState, bus: Bus, act: H
       scaleBtn,
       button(t('tb.overview'), t('tb.overview.title'), act.overview),
       button(t('tb.home'), t('tb.home.title'), act.home),
+      button(t('tb.search'), t('tb.search.title'), act.search),
       button(t('tb.share'), t('tb.share.title'), act.share),
       button(t('tb.lang'), t('tb.lang.title'), act.toggleLang, 'btn--lang'),
     ),

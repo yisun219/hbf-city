@@ -144,7 +144,10 @@ export function createPicker(opts: {
   dom.addEventListener('click', (e) => {
     // a drag that ends on the canvas is a pan, not a click
     if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return
-    bus.emit('select', { id: pick(e.clientX, e.clientY) })
+    const id = pick(e.clientX, e.clientY)
+    // report what exactly was hit first (a touch has no hover before it)
+    onHoverHit?.(lastHit, e.clientX, e.clientY)
+    bus.emit('select', { id })
   })
   dom.addEventListener('dblclick', (e) => {
     const id = pick(e.clientX, e.clientY)

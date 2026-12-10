@@ -65,8 +65,9 @@ has been erased.
 | Drag | Pan |
 | Shift-drag, Ctrl-drag or right-drag | Orbit |
 | Wheel | Zoom toward the cursor |
-| Click | Select (a core die slides out; a base-die part lifts the core dies) |
-| Double-click | Focus the camera |
+| Click | Select and zoom in: a closed stack opens, a core die slides out, a base-die part lifts the core dies |
+| Click a block on the selected die | Pin it for the page-by-page view and move in on it |
+| Double-click | Frame the part again |
 | Hover a die, up close | Read the block under the cursor |
 | `T` | Start the tour (`←` `→` to step, `Esc` to leave) |
 | `X` / `A` | Open or close the selected stack / all stacks |
@@ -75,7 +76,10 @@ has been erased.
 | `W` | Block state / wear view |
 | `H` / `O` | Home view / top-down overview |
 | `N` / `L` / `B` / `V` | Light–dark / labels / GPU bulk silicon / true scale |
-| `Esc` | Deselect |
+| `Esc` | Step back out one level (block, die, stack, package) |
+| `↑` / `↓` | With a core die selected: the die above or below |
+| `←` / `→` | With a block pinned: the block before or after |
+| `/` | Search for a part by name |
 
 ## Run it locally
 
@@ -98,7 +102,8 @@ URL parameters, for links and screenshots: `lang=en|zh`,
 `die=0..15`, `select=<component id>`, `focus=<component id>`, `scale=1..12`,
 `labels=0|1`, `model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick`,
 `workload=toC|toB|coding|thinking`,
-`policy=arrival|hbflex-pack|hbflex|greedy|flashaccel|tamer-pack|tamer-wear|tamer`,
+`policy=arrival|hbflex-pack|hbflex|flashaccel|tamer-pack|tamer-wear|tamer|greedy|costbenefit|fifo|dchoices|swl`,
+`evict=lru|fifo|reuse`,
 `compare=<policy>`, `block=0..511` (pins that block of the selected die),
 `memory=hbf|hbm1`, `hbm=scratch|decode|writeback`,
 `width=1|4|16`,
@@ -176,7 +181,31 @@ write amplification here (1.03–1.27× over 48 simulated hours) is above the
 paper's 1.01×, and the benefit of rotation, which builds up over months, does
 not show in a run of days beyond the weights visibly moving.
 
-The other policies do no wear leveling: free blocks are taken in queue order.
+**What an SSD would do.** Five policies treat the KV cache as a conventional
+flash translation layer would, with one log per domain and delayed reclaim,
+and differ in the block garbage collection copies out: the fewest valid pages
+(greedy; Hu et al., SYSTOR 2009), the best benefit over cost,
+(1 − u) × age ÷ (1 + u) (Rosenblum and Ousterhout, 1992), the block written
+longest ago (a circular log), or the fewest valid pages among ten drawn at
+random (d-choices; Van Houdt, SIGMETRICS 2013). The fifth adds an SSD's wear
+leveling to greedy: writes take the least erased free block, and the weights
+move onto a worn block once it is 16 erases ahead (threshold-triggered static
+wear leveling, as surveyed by Gal and Toledo, 2005, and in Chang et al.,
+DAC 2007; the threshold and the 10-minute check are this simulator's choice).
+Over 30 simulated hours of Qwen3 To-C their write amplification is 1.18–1.23×,
+and static wear leveling brings the most-erased block from 1.42× to 1.15× of
+the mean.
+
+**Eviction** is a separate choice: least recently used (HBFlex §5.4), first
+cached first out, or the workload-aware policy of Wang et al. (USENIX ATC
+2025), which evicts the session least likely to be reused soon, from an
+exponential fitted to the reuse times of sessions with the same number of
+turns. With terabytes of flash nearly every returning conversation finds its
+KV under any of them (99.6–100% in the runs above), so the policy mostly
+changes which blocks go stale: FIFO eviction lets KV die in the order it was
+written and lowered HBFlex's write amplification from 1.17× to 1.09×.
+
+Apart from TAMER and the SSD wear-leveling policy, the policies do no wear leveling: free blocks are taken in queue order.
 OCP §11.4 recommends enabling base-die or host-controlled wear leveling; they
 leave it out, so the wear view, the wear distribution and the "first
 wear-out" projection show what wear looks like without it. Data refresh,

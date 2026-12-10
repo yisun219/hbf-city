@@ -103,11 +103,39 @@ export interface PolicySpec {
   wearAware?: boolean
   /** weight blocks swap with worn resting blocks every ROTATE_PERIOD_S (TAMER T3) */
   rotate?: boolean
+  /** which block garbage collection copies out when none is entirely invalid (default greedy) */
+  victim?: VictimPolicy
+  /** threshold-triggered static wear leveling: weights move once a resting block is STATIC_WL_GAP erases ahead */
+  staticWl?: boolean
   /** heading the scenario card lists it under (i18n key) */
-  group: 'pg.hbflex' | 'pg.other' | 'pg.tamer'
+  group: 'pg.hbflex' | 'pg.other' | 'pg.tamer' | 'pg.ftl'
 }
 
-export type PolicyId = 'arrival' | 'hbflex-pack' | 'hbflex' | 'greedy' | 'flashaccel' | 'tamer-pack' | 'tamer-wear' | 'tamer'
+/**
+ * GC victim selection for a log-structured store, from the SSD literature:
+ *   greedy       the block with the fewest valid pages (Hu et al., SYSTOR 2009)
+ *   costBenefit  the largest (1 - u) x age / (1 + u), u the valid share and
+ *                age the time since the block was written (Rosenblum and
+ *                Ousterhout's LFS cleaner, 1992)
+ *   fifo         the block written longest ago, as a circular log cleans
+ *   dchoices     the fewest valid pages among d = 10 blocks drawn at random
+ *                (Van Houdt, SIGMETRICS 2013)
+ */
+export type VictimPolicy = 'greedy' | 'costBenefit' | 'fifo' | 'dchoices'
+
+export type PolicyId =
+  | 'arrival'
+  | 'hbflex-pack'
+  | 'hbflex'
+  | 'flashaccel'
+  | 'tamer-pack'
+  | 'tamer-wear'
+  | 'tamer'
+  | 'greedy'
+  | 'costbenefit'
+  | 'fifo'
+  | 'dchoices'
+  | 'swl'
 
 /**
  * Block-allocation policies, in the order the scenario card lists them. The
@@ -119,12 +147,18 @@ export const POLICIES: Record<PolicyId, PolicySpec> = {
   arrival: { place: 'shared', reclaim: 'immediate', group: 'pg.hbflex' },
   'hbflex-pack': { place: 'label', reclaim: 'immediate', group: 'pg.hbflex' },
   hbflex: { place: 'label', reclaim: 'delayed', group: 'pg.hbflex' },
-  greedy: { place: 'shared', reclaim: 'delayed', group: 'pg.other' },
   flashaccel: { place: 'session', reclaim: 'immediate', group: 'pg.other' },
   // TAMER's three steps, as its evaluation adds them (arXiv 2611.40457)
   'tamer-pack': { place: 'tail', reclaim: 'delayed', group: 'pg.tamer' },
   'tamer-wear': { place: 'tail', reclaim: 'delayed', wearAware: true, group: 'pg.tamer' },
   tamer: { place: 'tail', reclaim: 'delayed', wearAware: true, rotate: true, group: 'pg.tamer' },
+  // what a conventional SSD's flash translation layer would do: one log, and
+  // the classic GC victim rules and wear leveling of the SSD literature
+  greedy: { place: 'shared', reclaim: 'delayed', group: 'pg.ftl' },
+  costbenefit: { place: 'shared', reclaim: 'delayed', victim: 'costBenefit', group: 'pg.ftl' },
+  fifo: { place: 'shared', reclaim: 'delayed', victim: 'fifo', group: 'pg.ftl' },
+  dchoices: { place: 'shared', reclaim: 'delayed', victim: 'dchoices', group: 'pg.ftl' },
+  swl: { place: 'shared', reclaim: 'delayed', wearAware: true, staticWl: true, group: 'pg.ftl' },
 }
 
 /** Delayed reclaim thresholds, as fractions of a domain's KV superblocks. */
@@ -149,6 +183,15 @@ export const TAMER_VALID_STEP = Math.round(PAGES_PER_SB * 0.05)
 export const ROTATE_PERIOD_S = 24 * 3600
 export const ROTATE_BLOCKS = 4
 export const ROTATE_TARGET_MAX_VALID = Math.floor(PAGES_PER_SB * 0.05)
+/** d of the d-choices GC rule; Van Houdt shows d = 10 is close to greedy. */
+export const D_CHOICES = 10
+/**
+ * Static wear leveling moves a weight block once a resting block is this many
+ * erases ahead of it, and checks every STATIC_WL_PERIOD_S. The published
+ * schemes leave the threshold to the product; these two are this simulator's.
+ */
+export const STATIC_WL_GAP = 16
+export const STATIC_WL_PERIOD_S = 600
 /** Open-block key of the delayed shared log's GC copies; placement keys (labels, session ids) are never negative. */
 const GC_KEY = -1
 
@@ -232,6 +275,8 @@ export interface Store {
   release(session: number): void
   /** One round of weight rotation (policies with `rotate`). Returns the swaps made. */
   rotate(now: number): number
+  /** One check of static wear leveling (policies with `staticWl`). Returns the swaps made. */
+  levelStatic(now: number): number
   /** weight superblocks rewritten per domain since the last drain (rotation) */
   readonly domRotate: Float64Array
   /**
@@ -635,23 +680,55 @@ export function createStore(
     eraseSb(sb)
   }
 
+  /** a small deterministic generator for the d-choices draw */
+  let lcg = 0x2545f491
+  function rand(n: number): number {
+    lcg = (Math.imul(lcg, 1664525) + 1013904223) >>> 0
+    return Math.floor((lcg / 4294967296) * n)
+  }
+
   /**
    * The closed superblock of domain `d` to copy out, if its pages fit in
-   * `room`; -1 otherwise. Greedy: the least valid, at least a quarter stale.
-   * TAMER: at most half valid, the least valid first; with wear-aware
-   * selection, valid pages count in steps of 5 % of a block and ties go to
-   * the least erased.
+   * `room`; -1 otherwise. Every rule skips blocks less than a quarter stale
+   * (half, under TAMER): copying out a nearly full block frees almost nothing.
+   *   greedy       the least valid
+   *   costBenefit  the largest (1 - u) x age / (1 + u)
+   *   fifo         the one closed longest ago
+   *   dchoices     the least valid of D_CHOICES drawn at random
+   * TAMER: the least valid first; with wear-aware selection, valid pages
+   * count in steps of 5 % of a block and ties go to the least erased.
    */
-  function pickVictim(d: number, room: number): number {
-    let pick = -1
+  function pickVictim(d: number, room: number, now: number): number {
     const limit = Math.min(tail ? TAMER_VICTIM_MAX_VALID : VICTIM_MAX_VALID, room)
+    const eligible = (sb: number) =>
+      // closed blocks, and under tail placement released tails nobody is writing
+      (state[sb] === SbState.Closed || isReleased(sb)) && valid[sb] <= limit && written[sb] > 0
+    const rule = spec.victim ?? 'greedy'
+    if (rule === 'dchoices') {
+      // a few redraws when the sample holds nothing eligible
+      for (let attempt = 0; attempt < 8; attempt++) {
+        let pick = -1
+        for (let i = 0; i < D_CHOICES; i++) {
+          const sb = d * BLOCKS + rand(BLOCKS)
+          if (eligible(sb) && (pick < 0 || valid[sb] < valid[pick])) pick = sb
+        }
+        if (pick >= 0) return pick
+      }
+      return -1
+    }
+    let pick = -1
     let best = Infinity
     let bestErase = Infinity
     for (let b = 0; b < BLOCKS; b++) {
       const sb = d * BLOCKS + b
-      // closed blocks, and under tail placement released tails nobody is writing
-      if ((state[sb] !== SbState.Closed && !isReleased(sb)) || valid[sb] > limit || written[sb] === 0) continue
-      const v = spec.wearAware ? Math.floor(valid[sb] / TAMER_VALID_STEP) : valid[sb]
+      if (!eligible(sb)) continue
+      let v: number
+      if (rule === 'fifo') v = closedAt[sb]
+      else if (rule === 'costBenefit') {
+        const u = valid[sb] / PAGES_PER_SB
+        // smallest cost over benefit, so the comparison below can stay "less than"
+        v = -((1 - u) * Math.max(1e-9, now - closedAt[sb])) / (1 + u)
+      } else v = spec.wearAware && tail ? Math.floor(valid[sb] / TAMER_VALID_STEP) : valid[sb]
       if (v < best || (v === best && spec.wearAware && erase[sb] < bestErase)) {
         pick = sb
         best = v
@@ -677,7 +754,9 @@ export function createStore(
         // leaves the most erased ones resting once enough blocks are free
         let pick = -1
         let pickT = Infinity
-        for (let b = 0; b < BLOCKS; b++) {
+        // a circular log and a random draw take what their rule names, stale or not
+        const staleFirst = spec.victim !== 'fifo' && spec.victim !== 'dchoices'
+        for (let b = 0; staleFirst && b < BLOCKS; b++) {
           const sb = d * BLOCKS + b
           if (state[sb] !== SbState.Closed || valid[sb] !== 0) continue
           const rank = spec.wearAware ? erase[sb] : closedAt[sb]
@@ -705,7 +784,7 @@ export function createStore(
         } else {
           // otherwise copy one out: that still frees space as long as some of
           // its pages are stale
-          pick = pickVictim(d, gcRoom(d))
+          pick = pickVictim(d, gcRoom(d), now)
           if (pick < 0) break
           collect(pick, now)
           // bound the work of one call; the next pass carries on
@@ -803,62 +882,82 @@ export function createStore(
     sessionOpen.delete(session)
   }
 
+  const swapSrc: number[] = []
+  const swapTgt: number[] = []
   /**
-   * TAMER T3, one round. In every domain the four least erased weight blocks
-   * are paired with the most erased resting blocks (free, entirely invalid,
-   * or closed and at most 5 % valid), ranked by the erase count they will
-   * have once they hold weights. A pair swaps only if the target still ends
-   * up more erased than the source after the erase that returns the source
-   * to the KV cache.
+   * Swap weight blocks of domain `d` with more erased resting blocks (free,
+   * entirely invalid, or closed and at most 5 % valid): the least erased
+   * weight block with the most erased target, ranked by the erase count the
+   * target will have once it holds weights. A pair swaps only if the target
+   * ends up more than `gap` erases ahead of the source; at most `max` swaps.
+   */
+  function swapWeights(d: number, now: number, max: number, gap: number): number {
+    const after = (sb: number) => erase[sb] + (state[sb] === SbState.Free ? 0 : 1)
+    swapSrc.length = 0
+    swapTgt.length = 0
+    for (let b = 0; b < BLOCKS; b++) {
+      const sb = d * BLOCKS + b
+      if (state[sb] === SbState.Weights) swapSrc.push(sb)
+      else if (state[sb] === SbState.Free || (state[sb] === SbState.Closed && valid[sb] <= ROTATE_TARGET_MAX_VALID)) swapTgt.push(sb)
+    }
+    swapSrc.sort((a, b) => erase[a] - erase[b] || a - b)
+    swapTgt.sort((a, b) => after(b) - after(a) || a - b)
+    const n = Math.min(max, swapSrc.length, swapTgt.length)
+    let swaps = 0
+    for (let i = 0; i < n; i++) {
+      const from = swapSrc[i]
+      const to = swapTgt[i]
+      if (after(to) - erase[from] <= gap) break
+      if (state[to] === SbState.Closed) {
+        if (valid[to] > gcRoom(d)) continue
+        if (valid[to] > 0) collect(to, now)
+        else eraseSb(to)
+      }
+      // an earlier copy may have opened this block in the meantime
+      if (state[to] !== SbState.Free) continue
+      removeFree(to)
+      state[to] = SbState.Weights
+      written[to] = PAGES_PER_SB
+      valid[to] = PAGES_PER_SB
+      mark(to)
+      // the source goes back to the KV cache, erased before its first write
+      written[from] = 0
+      valid[from] = 0
+      erase[from]++
+      if (erase[from] > stats.maxErase) stats.maxErase = erase[from]
+      stats.erases++
+      domErase[d]++
+      state[from] = SbState.Free
+      putFree(from)
+      mark(from)
+      stats.rotated++
+      domRotate[d]++
+      swaps++
+    }
+    return swaps
+  }
+
+  /**
+   * TAMER T3, one round: four weight blocks per domain, swapped only if the
+   * target still ends up more erased than the source after the erase that
+   * returns the source to the KV cache (a gap of more than one).
    */
   function rotate(now: number): number {
     if (!spec.rotate) return 0
     let swaps = 0
-    const src: number[] = []
-    const tgt: number[] = []
-    const after = (sb: number) => erase[sb] + (state[sb] === SbState.Free ? 0 : 1)
-    for (let d = 0; d < domains; d++) {
-      src.length = 0
-      tgt.length = 0
-      for (let b = 0; b < BLOCKS; b++) {
-        const sb = d * BLOCKS + b
-        if (state[sb] === SbState.Weights) src.push(sb)
-        else if (state[sb] === SbState.Free || (state[sb] === SbState.Closed && valid[sb] <= ROTATE_TARGET_MAX_VALID)) tgt.push(sb)
-      }
-      src.sort((a, b) => erase[a] - erase[b] || a - b)
-      tgt.sort((a, b) => after(b) - after(a) || a - b)
-      const n = Math.min(ROTATE_BLOCKS, src.length, tgt.length)
-      for (let i = 0; i < n; i++) {
-        const from = src[i]
-        const to = tgt[i]
-        if (after(to) <= erase[from] + 1) break
-        if (state[to] === SbState.Closed) {
-          if (valid[to] > gcRoom(d)) continue
-          if (valid[to] > 0) collect(to, now)
-          else eraseSb(to)
-        }
-        // an earlier copy may have opened this block in the meantime
-        if (state[to] !== SbState.Free) continue
-        removeFree(to)
-        state[to] = SbState.Weights
-        written[to] = PAGES_PER_SB
-        valid[to] = PAGES_PER_SB
-        mark(to)
-        // the source goes back to the KV cache, erased before its first write
-        written[from] = 0
-        valid[from] = 0
-        erase[from]++
-        if (erase[from] > stats.maxErase) stats.maxErase = erase[from]
-        stats.erases++
-        domErase[d]++
-        state[from] = SbState.Free
-        putFree(from)
-        mark(from)
-        stats.rotated++
-        domRotate[d]++
-        swaps++
-      }
-    }
+    for (let d = 0; d < domains; d++) swaps += swapWeights(d, now, ROTATE_BLOCKS, 1)
+    return swaps
+  }
+
+  /**
+   * Static wear leveling, one check: cold data (here the weights) moves onto
+   * a worn block once that block is STATIC_WL_GAP erases ahead, as in the
+   * threshold-triggered schemes of the SSD literature.
+   */
+  function levelStatic(now: number): number {
+    if (!spec.staticWl) return 0
+    let swaps = 0
+    for (let d = 0; d < domains; d++) swaps += swapWeights(d, now, ROTATE_BLOCKS, STATIC_WL_GAP)
     return swaps
   }
 
@@ -960,6 +1059,7 @@ export function createStore(
     reclaim,
     release,
     rotate,
+    levelStatic,
     domRotate,
     pageOwners(sb) {
       if (!owner || state[sb] === SbState.Weights) return null

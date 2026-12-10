@@ -44,6 +44,8 @@ export function writeScenario(params: URLSearchParams, s: Scenario, compare: Pol
     params.delete('memory')
     params.delete('hbm')
   }
+  if (s.evict !== 'lru') params.set('evict', s.evict)
+  else params.delete('evict')
   if (Math.abs(s.loadScale - 1) > 1e-9) params.set('load', String(Math.round(s.loadScale * 100) / 100))
   else params.delete('load')
   if (compare) params.set('compare', compare)

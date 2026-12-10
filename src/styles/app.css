@@ -1721,3 +1721,167 @@ button {
 .btn[hidden] {
   display: none;
 }
+
+/* ---------------------------------------------------------------- trail */
+.trail {
+  order: -2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(760px, calc(100vw - 28px));
+  padding: 5px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  font-size: 12px;
+}
+
+.trail[hidden] {
+  display: none;
+}
+
+.trail__list {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  white-space: nowrap;
+}
+
+.trail__list[hidden] {
+  display: none;
+}
+
+.trail__list li + li::before {
+  content: '›';
+  margin: 0 6px;
+  color: var(--ink-faint);
+}
+
+.trail__step {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.trail__step:hover,
+.trail__step:focus-visible {
+  background: var(--raise);
+  outline: none;
+}
+
+.trail__here {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.trail__hint {
+  color: var(--ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trail__list:not([hidden]) + .trail__hint {
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+
+/* ---------------------------------------------------------------- search */
+.search {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(420px, calc(100vw - 28px));
+  padding: 8px;
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  box-shadow: var(--shadow);
+  z-index: 30;
+}
+
+.search[hidden] {
+  display: none;
+}
+
+.search__in {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raise);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.search__in:focus {
+  outline: none;
+  border-color: var(--line-strong);
+}
+
+.search__list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.search__item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.search__item--on,
+.search__item:hover {
+  background: var(--raise);
+}
+
+.search__name {
+  font-weight: 600;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.search__role {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search__empty {
+  margin: 6px 8px 2px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+
+.search__empty[hidden] {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .trail__hint {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .trail:has(.trail__list[hidden]) {
+    display: none;
+  }
+}

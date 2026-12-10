@@ -4,7 +4,7 @@ import { MODELS, activeBytesPerToken, weightBytesTouched } from './models'
 import type { ModelId, ModelProfile } from './models'
 import { createHistory } from './history'
 import type { History, Sample } from './history'
-import { LABEL_WINDOW, PAGES_PER_SB, ROTATE_PERIOD_S, createStore } from './store'
+import { LABEL_WINDOW, PAGES_PER_SB, ROTATE_PERIOD_S, STATIC_WL_PERIOD_S, createStore } from './store'
 import type { InterleaveWidth, PolicyId, SbState, Store } from './store'
 import { TRACES, makeRng, nextArrival, planSession, sampleQuantiles } from './workload'
 import type { SessionPlan, TraceStats, WorkloadId } from './workload'
@@ -48,6 +48,29 @@ import type { SessionPlan, TraceStats, WorkloadId } from './workload'
  * waits for the HBM traffic. Evicting a session frees its HBM KV unwritten.
  * ==========================================================================*/
 
+/**
+ * Which idle session loses its KV when the cache is full:
+ *   lru    the least recently used (HBFlex §5.4)
+ *   fifo   the one whose KV was cached first
+ *   reuse  the one least likely to be reused soon: the workload-aware policy
+ *          of Wang et al. (USENIX ATC 2025), whose traces drive this
+ *          simulator. Sessions are grouped by how many turns they have had;
+ *          the chance that a group's session is reused in the next `life`
+ *          seconds, t seconds after its last use, is F(t + life) - F(t), with
+ *          F an exponential fitted to that group's reuse times; the least
+ *          recently used session of each group is a candidate and the lowest
+ *          chance is evicted. Here F(t) = p_k (1 - e^(-lambda t)): p_k is the
+ *          share of sessions with k turns that have another, lambda fits the
+ *          trace's median follow-up gap, and life is its 90th-percentile gap
+ *          (the paper leaves life to the deployment). Its second key, the
+ *          offset of a block in its prompt, has no counterpart here: a
+ *          session's KV is evicted whole.
+ */
+export type EvictPolicy = 'lru' | 'fifo' | 'reuse'
+export const EVICT_POLICIES: readonly EvictPolicy[] = ['lru', 'fifo', 'reuse']
+/** Sessions with this many turns or more share one group in the reuse policy. */
+const REUSE_GROUPS = 8
+
 export type HbmRole = 'scratch' | 'decode' | 'writeback'
 export const HBM_ROLES: readonly HbmRole[] = ['scratch', 'decode', 'writeback']
 
@@ -68,6 +91,8 @@ export interface SimOptions {
   hbmRole: HbmRole
   /** record the owner of every page, for the page-by-page view of a block (about 80 MB) */
   trackPages: boolean
+  /** which idle session is evicted first */
+  evict: EvictPolicy
 }
 
 export const DEFAULT_SIM: SimOptions = {
@@ -82,6 +107,7 @@ export const DEFAULT_SIM: SimOptions = {
   memory: 'hbf',
   hbmRole: 'decode',
   trackPages: false,
+  evict: 'lru',
 }
 
 /**
@@ -223,6 +249,10 @@ interface Session {
   evictions: number
   /** bytes of its KV held in HBM (hybrid package) */
   hbm: number
+  /** when it was last used: a turn arrived or finished */
+  lastUse: number
+  /** its group in the reuse policy, or -1 while it is in none */
+  group: number
 }
 
 const enum RState {
@@ -274,6 +304,9 @@ export interface SimMetrics {
   hbmBps: number
   /** KV moved from HBM to HBF */
   spillBps: number
+  /** follow-up turns so far, and those that found their session's KV still cached */
+  followUps: number
+  followUpHits: number
 }
 
 export interface WearStats {
@@ -424,6 +457,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   }
 
   let nextRotate = ROTATE_PERIOD_S
+  let nextStaticWl = STATIC_WL_PERIOD_S
 
   /* ---- HBM (hybrid package) ---------------------------------------------- */
   let hbmUsed = 0
@@ -490,6 +524,48 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   let running: Request[] = []
   /** resident sessions in least-recently-used order (Map keeps insertion order) */
   const lru = new Map<number, Session>()
+  /** resident sessions in the order their KV was first cached */
+  const fifo = new Map<number, Session>()
+  /** the reuse policy's groups, each in least-recently-used order */
+  const groups: Map<number, Session>[] = Array.from({ length: REUSE_GROUPS + 1 }, () => new Map())
+  // The reuse profile, from the trace's own distributions (the paper samples recent traffic).
+  const groupReuse = new Float64Array(REUSE_GROUPS + 1)
+  {
+    const count = new Float64Array(REUSE_GROUPS + 2)
+    const N = 4000
+    for (let i = 0; i < N; i++) {
+      const n = Math.max(1, Math.round(sampleQuantiles(trace.turnsQ, (i + 0.5) / N)))
+      // a session with n turns passes through groups 1..n
+      for (let k = 1; k <= Math.min(n, REUSE_GROUPS + 1); k++) count[k]++
+    }
+    for (let k = 1; k <= REUSE_GROUPS; k++) groupReuse[k] = count[k] > 0 ? count[k + 1] / count[k] : 0
+    // the last group holds every longer session: the share of them that go on is about the same as the group before
+    if (count[REUSE_GROUPS + 1] === 0) groupReuse[REUSE_GROUPS] = 0
+  }
+  const reuseLambda = Math.LN2 / Math.max(1, sampleQuantiles(trace.gapQ, 0.5))
+  const reuseLife = sampleQuantiles(trace.gapQ, 0.9)
+  /** Chance that a session of group `k`, idle for `t` seconds, is reused within the next `life` seconds. */
+  const reuseProb = (k: number, t: number): number => groupReuse[k] * (Math.exp(-reuseLambda * t) - Math.exp(-reuseLambda * (t + reuseLife)))
+
+  /** A session was just used: it moves to the recent end of its queues. */
+  function touch(s: Session): void {
+    s.lastUse = now
+    lru.delete(s.id)
+    lru.set(s.id, s)
+    if (!fifo.has(s.id)) fifo.set(s.id, s)
+    if (o.evict === 'reuse') {
+      if (s.group >= 0) groups[s.group].delete(s.id)
+      s.group = Math.min(REUSE_GROUPS, Math.max(1, s.next))
+      groups[s.group].set(s.id, s)
+    }
+  }
+  /** Its KV is gone: it leaves every queue. */
+  function forget(s: Session): void {
+    lru.delete(s.id)
+    fifo.delete(s.id)
+    if (s.group >= 0) groups[s.group].delete(s.id)
+    s.group = -1
+  }
   const backlog = new Float64Array(domains)
   const domRead = new Float64Array(domains)
   const domWrite = new Float64Array(domains)
@@ -515,6 +591,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     memoryBound: 0,
     hbmBps: 0,
     spillBps: 0,
+    followUps: 0,
+    followUpHits: 0,
   }
   const TAU = 20
   /** Exponential average; early on it spans the time elapsed, so it starts near the true mean. */
@@ -569,6 +647,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
         running: 0,
         evictions: 0,
         hbm: 0,
+        lastUse: nextRoot,
+        group: -1,
       }
       sessions.set(s.id, s)
       domainCursor = (domainCursor + 1) % domains
@@ -593,6 +673,10 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       // A follow-up reuses the session's KV if it is still resident;
       // otherwise the whole context is prefilled (and written) again.
       const prefill = s.resident || a.turn === 0 ? turn.newTokens : s.ctx + turn.newTokens
+      if (a.turn > 0) {
+        metrics.followUps++
+        if (s.resident) metrics.followUpHits++
+      }
       if (!s.resident) {
         s.resident = true
         s.ctx = 0
@@ -612,8 +696,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       s.next = a.turn + 1
       s.running++
       s.reqs.push(r.id)
-      lru.delete(s.id)
-      lru.set(s.id, s)
+      touch(s)
       waiting.push(r)
     }
     while (running.length < o.maxBatch && waiting.length) {
@@ -637,6 +720,22 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   }
 
   /* ---- eviction ------------------------------------------------------------------- */
+  function evictSession(s: Session): void {
+    store.invalidate(s.reqs, now)
+    // KV of an evicted session that never reached flash is no longer needed
+    for (const r of stalled) if (r.s === s) r.pend = 0
+    s.reqs.length = 0
+    s.resident = false
+    s.evictions++
+    if (s.hbm > 0) {
+      hbmUsed -= s.hbm
+      s.hbm = 0
+      hbmQueue.delete(s)
+    }
+    forget(s)
+    if (s.next >= s.plan.turns.length) sessions.delete(s.id)
+  }
+
   function evict(): void {
     const cap = store.kvPages
     // A refused write means no domain could take it: GC cannot free space that
@@ -645,22 +744,32 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     refusedSeen = store.stats.refusedPages
     if (store.stats.validPages <= EVICT_HIGH * cap && !pressure) return
     const target = pressure ? Math.min(EVICT_LOW * cap, store.stats.validPages - 0.005 * cap) : EVICT_LOW * cap
-    for (const [id, s] of lru) {
-      if (store.stats.validPages <= target) break
-      if (s.running > 0) continue
-      store.invalidate(s.reqs, now)
-      // KV of an evicted session that never reached flash is no longer needed
-      for (const r of stalled) if (r.s === s) r.pend = 0
-      s.reqs.length = 0
-      s.resident = false
-      s.evictions++
-      if (s.hbm > 0) {
-        hbmUsed -= s.hbm
-        s.hbm = 0
-        hbmQueue.delete(s)
+    if (o.evict === 'reuse') {
+      // Wang et al.: the least recently used idle session of each group is a
+      // candidate; the one least likely to be reused soon goes first
+      while (store.stats.validPages > target) {
+        let pick: Session | null = null
+        let low = Infinity
+        for (let k = 1; k <= REUSE_GROUPS; k++) {
+          for (const s of groups[k].values()) {
+            if (s.running > 0) continue
+            const p = reuseProb(k, now - s.lastUse)
+            if (p < low || (p === low && pick !== null && s.lastUse < pick.lastUse)) {
+              low = p
+              pick = s
+            }
+            break
+          }
+        }
+        if (!pick) break
+        evictSession(pick)
       }
-      lru.delete(id)
-      if (s.next >= s.plan.turns.length) sessions.delete(id)
+    } else {
+      for (const s of (o.evict === 'fifo' ? fifo : lru).values()) {
+        if (store.stats.validPages <= target) break
+        if (s.running > 0) continue
+        evictSession(s)
+      }
     }
     if (stalled.length) stalled = stalled.filter((r) => r.pend > 0)
   }
@@ -792,8 +901,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       // with no request in flight, its tail block is free for others (TAMER)
       if (s.running === 0) store.release(s.id)
       s.ctx = r.ctx
-      lru.delete(s.id)
-      lru.set(s.id, s)
+      touch(s)
       if (s.next < s.plan.turns.length) {
         const gap = s.plan.turns[s.next].gap
         heapPush({ t: Math.max(r.arrival + gap, now + 0.05), s, turn: s.next })
@@ -808,6 +916,10 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     spillOver()
     evict()
     store.reclaim(now)
+    if (store.spec.staticWl && now >= nextStaticWl) {
+      store.levelStatic(now)
+      nextStaticWl = now + STATIC_WL_PERIOD_S
+    }
     if (store.spec.rotate && now >= nextRotate) {
       // TAMER rotates every 24 hours "at low load"; the load here has no daily cycle, so only the period is kept
       store.rotate(now)
@@ -907,6 +1019,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       wearMax: store.stats.maxErase,
       hbmKvBytes: hbmUsed,
       spillBps: metrics.spillBps,
+      kvHitRatio: metrics.followUps > 0 ? metrics.followUpHits / metrics.followUps : 1,
     }
   }
 

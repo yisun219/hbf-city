@@ -31,6 +31,7 @@ export const SERIES = [
   'wearMax',
   'hbmKvBytes',
   'spillBps',
+  'kvHitRatio',
 ] as const
 export type SeriesKey = (typeof SERIES)[number]
 
@@ -57,6 +58,7 @@ export const SERIES_UNITS: Record<SeriesKey, string> = {
   wearMax: 'erases',
   hbmKvBytes: 'B',
   spillBps: 'B/s',
+  kvHitRatio: 'fraction',
 }
 
 export const HISTORY_CAP = 720

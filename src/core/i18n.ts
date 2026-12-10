@@ -208,6 +208,10 @@ export const STRINGS: Record<string, [string, string]> = {
   'reclaim.immediate': ['At eviction', '淘汰时立即回收'],
   'reclaim.delayed': ['Once 95% written', '95% 的 block 写满后'],
   'victim.greedy': ['Fewest valid pages', '有效页最少的先回收'],
+  'victim.costBenefit': ['Best benefit ÷ cost', '收益 ÷ 成本最高的'],
+  'victim.fifo': ['Written longest ago', '最早写满的先回收'],
+  'victim.dchoices': ['Fewest valid of 10 random', '随机 10 个里有效页最少'],
+  'weights.static': ['Move at a 16-erase gap', '差 16 次擦除就搬'],
   'victim.tamer': ['≤ half valid, fewest first', '不过半，有效页少的先'],
   'victim.tamerWear': ['≤ half valid, least erased', '不过半，再比擦除次数'],
   'spec.take': ['Free block', '取空块'],
@@ -218,7 +222,8 @@ export const STRINGS: Record<string, [string, string]> = {
   'weights.rotate': ['Rotate every 24 h', '每 24 小时轮换'],
   'place.tail': ['Per session, tails shared', '会话独占，尾块共用'],
   'pg.hbflex': ['HBFlex and its ablation (Fig. 19)', 'HBFlex 及其消融（图 19）'],
-  'pg.other': ['Other designs', '其他设计'],
+  'pg.other': ['Other HBF designs', '其他 HBF 设计'],
+  'pg.ftl': ['What an SSD would do (FTL)', '传统 SSD 的做法（FTL）'],
   'pol.arrival.short': ['Baseline: arrival order', '基线：按到达顺序'],
   'pol.arrival.detail': [
     'Sessions in a domain share blocks in arrival order. Evicting a session reclaims every block it wrote to at once, copying other sessions’ valid pages out first. A stand-in for HBFlex’s baseline (11.98× on average in its Fig. 19), which the paper does not define.',
@@ -278,7 +283,7 @@ export const STRINGS: Record<string, [string, string]> = {
   'tile.decode': ['Decode', '解码'],
   'tile.decode.title': ['Output tokens generated per second', '每秒生成的输出 token 数'],
   'tile.reqs': ['Requests', '请求'],
-  'tile.reqs.title': ['Requests completed per second', '每秒完成的请求数'],
+  'tile.reqs.title': ['Requests completed per second. Below: the share of follow-up turns that found their session’s KV still cached; the rest prefilled their whole context again.', '每秒完成的请求数。下方：后续轮次到达时会话的 KV 还在缓存里的比例；不在的要把整个上下文重新 prefill。'],
   'tile.reads': ['Reads', '读取'],
   'tile.reads.title': ['Bytes sensed from NAND per second: weights and KV', '每秒从 NAND 读出的字节数，含权重和 KV'],
   'tile.writes': ['KV writes', 'KV 写入'],
@@ -300,6 +305,7 @@ export const STRINGS: Record<string, [string, string]> = {
   'sub.noQueue': ['no queue', '无排队'],
   'sub.prefill': ['prefill {n}/s', 'prefill {n}/s'],
   'sub.dropped': ['{n} turned away', '拒绝 {n} 个'],
+  'sub.hit': ['KV reused {p}%', 'KV 复用 {p}%'],
   'sub.reads': ['weights + KV', '权重 + KV'],
   'sub.sram': ['SRAM {a} / {b} MB', 'SRAM {a} / {b} MB'],
   'sub.rows': ['block rows', 'block 行'],
@@ -545,6 +551,24 @@ export const STRINGS: Record<string, [string, string]> = {
   'comp.hbmMc.name': ['HBM controller {s}', 'HBM 控制器 {s}'],
   'comp.hbmMc.role': ['drives HBM stack {s}’s 16 channels', '驱动 HBM 堆叠 {s} 的 16 个通道'],
 
+  /* ---- trail and search ---- */
+  'trail.aria': ['Where you are', '当前位置'],
+  'trail.package': ['Package', '封装'],
+  'trail.block': ['Block {b}', 'Block {b}'],
+  'trail.back': ['Back out to {name}', '退回到{name}'],
+  'trail.hint.top': ['Click the GPU or a stack to zoom in', '点击 GPU 或任一堆叠，放大看细节'],
+  'trail.hint.stack': ['Click a die to pull it out · Esc back', '点一层 die 把它抽出来 · Esc 返回'],
+  'trail.hint.die': ['Click a block for its pages · ↑ ↓ other dies · Esc back', '点一个 block 逐页查看 · ↑ ↓ 换层 · Esc 返回'],
+  'trail.hint.block': ['Click a page to follow its session · ← → other blocks · Esc back', '点一页跟踪它的会话 · ← → 换 block · Esc 返回'],
+  'trail.hint.gpu': ['Click a GPC, the L2 cache or a PHY · Esc back', '点 GPC、L2 缓存或 PHY 看细节 · Esc 返回'],
+  'trail.hint.other': ['Esc steps back out', 'Esc 返回上一级'],
+  'tb.search': ['Search', '搜索'],
+  'tb.search.title': ['Find a part by name (/)', '按名称查找部件（/）'],
+  'search.aria': ['Find a part', '查找部件'],
+  'search.placeholder': ['GPU, die 9, SRAM, UCIe …', 'GPU、die 9、SRAM、UCIe …'],
+  'search.hint': ['Type a name; Enter flies to the first match.', '输入名称，回车飞到第一个结果。'],
+  'search.none': ['Nothing by that name', '没有这个名字的部件'],
+
   'rate.skipping': ['fast-forwarding to hour {h}', '快进到第 {h} 小时'],
 
   /* ---- wear histogram ---- */
@@ -592,6 +616,46 @@ export const STRINGS: Record<string, [string, string]> = {
   'scope.note.weights': ['Weights are written once when the model loads and read on every token.', '权重在加载模型时写入一次，之后每个 token 都要读。'],
   'scope.note.untracked': ['Page owners are recorded only for the run shown in 3D on a desktop screen; this run has counts only, drawn valid first.', '只有桌面屏幕上 3D 显示的那次运行会记录每页属于谁；这次运行只有计数，图里先画有效页。'],
   'toast.sessionGone': ['That session is no longer in the cache', '这个会话已经不在缓存里了'],
+
+  /* ---- classic FTL policies ---- */
+  'pol.costbenefit.short': ['Log + cost-benefit GC', '日志 + 收益成本比 GC'],
+  'pol.costbenefit.detail': [
+    'The same log, but GC copies out the block with the largest (1 − u) × age ÷ (1 + u), where u is its valid share and age the time since it was written: the cleaner of Rosenblum and Ousterhout’s log-structured file system (1992), which prefers old blocks because their remaining data are likely to stay. KV dies roughly in the order it was written, so here it behaves much like greedy.',
+    '还是同一个日志，但 GC 搬的是 (1 − u) × 年龄 ÷ (1 + u) 最大的 block，u 是有效页占比，年龄是写满后经过的时间。这是 Rosenblum 和 Ousterhout 的日志结构文件系统（1992）里的清理策略：偏向老的 block，因为里面剩下的数据多半还会留着。KV 大致按写入顺序失效，所以这里它和贪心差别不大。',
+  ],
+  'pol.fifo.short': ['Log + FIFO GC', '日志 + 先进先出 GC'],
+  'pol.fifo.detail': [
+    'The log is cleaned as a circular log: GC always takes the block written longest ago, copying out whatever is still valid, even when a younger block is entirely invalid. Blocks less than a quarter stale are skipped, as in the other rules. All blocks are erased in turn, which evens wear out without any wear leveling.',
+    '把日志当环形日志来清理：GC 总是取最早写满的 block，还有效的页就搬走，哪怕更新的 block 已经整块无效。和其他规则一样，无效页不到四分之一的 block 跳过。所有 block 轮流被擦，不做磨损均衡也比较均匀。',
+  ],
+  'pol.dchoices.short': ['Log + d-choices GC', '日志 + d 选一 GC'],
+  'pol.dchoices.detail': [
+    'GC draws d = 10 blocks at random and copies out the one with the fewest valid pages (Van Houdt, SIGMETRICS 2013): close to greedy’s write amplification without keeping every block sorted, and the random draw spreads erases.',
+    'GC 随机抽 d = 10 个 block，搬其中有效页最少的那个（Van Houdt，SIGMETRICS 2013）：不用给所有 block 排序，写放大接近贪心，随机抽取也让擦除更分散。',
+  ],
+  'pol.swl.short': ['Log + SSD wear leveling', '日志 + SSD 磨损均衡'],
+  'pol.swl.detail': [
+    'Greedy GC with the two wear-leveling steps of a conventional SSD. Dynamic: a write takes the least erased free block. Static: cold data, here the weights, is moved onto a worn block once that block is 16 erases ahead (threshold-triggered static wear leveling, as surveyed by Gal and Toledo, 2005, and in Chang et al., DAC 2007; the threshold and the 10-minute check are this simulator’s choice). Compare with TAMER’s rotation, which swaps a fixed four blocks per plane once a day.',
+    '贪心 GC，加上传统 SSD 的两步磨损均衡。动态：写入时取擦除最少的空块。静态：某个 block 比存冷数据（这里是权重）的 block 多擦 16 次时，把冷数据搬到这个磨损多的 block 上（阈值触发的静态磨损均衡，见 Gal 和 Toledo 2005 年的综述及 Chang 等 DAC 2007；阈值和每 10 分钟检查一次是本仿真定的）。可以和 TAMER 的轮换对比：TAMER 每天固定每个 plane 换四个 block。',
+  ],
+
+  /* ---- eviction ---- */
+  'f.evict': ['Eviction', '淘汰'],
+  'evict.lru': ['Least recently used', '最久未使用（LRU）'],
+  'evict.fifo': ['First cached, first out', '先进先出（FIFO）'],
+  'evict.reuse': ['By reuse probability', '按复用概率（Wang 等）'],
+  'evict.lru.detail': [
+    'When valid KV passes 90% of capacity, the sessions unused for longest lose their KV first, down to 85% (HBFlex §5.4).',
+    '有效 KV 超过容量的 90% 时，最久没用的会话先被淘汰，直到降到 85%（HBFlex §5.4）。',
+  ],
+  'evict.fifo.detail': [
+    'Sessions lose their KV in the order it was first cached, however recently they were used: one of the standard policies Wang et al. compare against. KV then dies in the order it was written, so whole blocks go stale together and GC copies less.',
+    '按 KV 最初缓存的先后顺序淘汰，不管最近用没用过。这是 Wang 等人拿来对比的标准策略之一。这样 KV 按写入顺序失效，整块整块地变无效，GC 要搬的页更少。',
+  ],
+  'evict.reuse.detail': [
+    'The workload-aware policy of Wang et al. (USENIX ATC 2025), whose traces drive this simulator. Sessions are grouped by how many turns they have had; the chance of reuse in the near future is F(t + life) − F(t), with t the time since last use and F an exponential fitted to the group; the session with the lowest chance goes first. A one-turn chat is less likely to return than a ten-turn one that has been idle just as long. Here F is fitted to the trace’s own turn counts and gaps, life is the 90th-percentile gap, and a session’s KV is evicted whole. The paper’s gain is with a cache about the size of the GPU’s HBM; with terabytes of flash nearly every returning conversation finds its KV under any policy (see “KV reused” in the Live panel).',
+    'Wang 等人（USENIX ATC 2025）的负载感知策略，本仿真用的 trace 就出自这篇论文。会话按已有的轮数分组；近期被复用的概率是 F(t + life) − F(t)，t 是距上次使用的时间，F 是对这一组拟合的指数分布；概率最低的会话先淘汰。同样闲置这么久，只聊过一轮的会话比聊了十轮的更不可能回来。这里 F 按 trace 自身的轮数和间隔分布拟合，life 取间隔的 90 分位，会话的 KV 整个淘汰。论文里的收益是在缓存只有 GPU 的 HBM 那么大时测到的；闪存有几个 TB，不管用哪种策略，几乎每个回来的对话都能找到自己的 KV（见实时指标里的“KV 复用”）。',
+  ],
 
   /* ---- tour ---- */
   'tour.prev': ['Back', '上一站'],

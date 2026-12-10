@@ -18,8 +18,8 @@ import { createRenderer } from './engine/renderer'
 import { MODELS } from './sim/models'
 import type { ModelId } from './sim/models'
 import { SERIES, SERIES_UNITS } from './sim/history'
-import { DEFAULT_SIM, HBM_ROLES, createSim, suggestedLoad } from './sim/sim'
-import type { FollowInfo, HbmRole, Sim } from './sim/sim'
+import { DEFAULT_SIM, EVICT_POLICIES, HBM_ROLES, createSim, suggestedLoad } from './sim/sim'
+import type { EvictPolicy, FollowInfo, HbmRole, Sim } from './sim/sim'
 import { BLOCKS, POLICIES, SbState, WIDTHS, domainDies } from './sim/store'
 import type { InterleaveWidth, PolicyId } from './sim/store'
 import { TRACES } from './sim/workload'
@@ -31,7 +31,11 @@ import { createInspector } from './ui/panel'
 import type { Inspector } from './ui/panel'
 import { SPEEDS, createSimPanel } from './ui/sim-panel'
 import type { Scenario, SimPanel } from './ui/sim-panel'
+import { createSearch } from './ui/search'
+import type { Search } from './ui/search'
 import { shareUrl, writeScenario } from './ui/share'
+import { createTrail } from './ui/trail'
+import type { Crumb, Trail } from './ui/trail'
 import { createTour } from './ui/tour'
 import type { Tour } from './ui/tour'
 import { createActivity } from './world/activity'
@@ -60,7 +64,7 @@ import { createSky } from './world/sky'
  *   model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick
  *   workload=toC|toB|coding|thinking
  *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel|tamer-pack|tamer-wear|tamer
- *   width=1|4|16
+ *   width=1|4|16   evict=lru|fifo|reuse
  *   compare=<a second policy, run on the same requests>
  *   load=<x suggested>   speed=<sim s per s>
  *   play=0|1   skip=<hours simulated before the first frame>   blocks=state|wear
@@ -224,6 +228,7 @@ async function boot(): Promise<void> {
     loadScale: params.has('load') ? clamp(Number(params.get('load')) || 1, 0.25, 1.5) : 1,
     memory: state.memory,
     hbmRole: pick<HbmRole>('hbm', HBM_ROLES, 'decode'),
+    evict: pick<EvictPolicy>('evict', EVICT_POLICIES, 'lru'),
   }
   let speed = params.has('speed') ? Number(params.get('speed')) || 600 : 600
   if (!(SPEEDS as readonly number[]).includes(speed)) speed = 600
@@ -250,6 +255,7 @@ async function boot(): Promise<void> {
       seed: 7,
       memory: s.memory,
       hbmRole: s.hbmRole,
+      evict: s.evict,
       trackPages: shown && window.innerWidth > 900,
     })
   }
@@ -284,6 +290,7 @@ async function boot(): Promise<void> {
         hoverSb = -1
         return blockTip.hide()
       }
+      hoverPoint.copy(hit!.point)
       const store = sim.store
       const w = store.width
       const perStack = HBF.diesPerStack / w
@@ -351,7 +358,9 @@ async function boot(): Promise<void> {
     } else if (site) {
       dir = [-site.inward * 0.7, 0.62, 0.62]
     } else if (def.district === 'gpu') {
-      dir = [0.3, 1, 0.55]
+      // close and steep: a click on the GPU should fill the view with its floor plan
+      dir = [0.12, 1, 0.42]
+      distance = clamp(r * 1.3 + 25, 60, 900)
     } else if (def.district === 'package') {
       dir = [0.5, 0.9, 0.7]
       distance = clamp(r * 1.4 + 60, 60, 2400)
@@ -386,7 +395,7 @@ async function boot(): Promise<void> {
     // A die slides out, the base is uncovered or a stack opens first: frame the
     // part where it ends up, once it has stopped moving. The limit counts frames,
     // not seconds: a deep link asks before the first frame, and those are slow.
-    const moves = def.die !== undefined || BASE_PARTS.has(def.doc) || def.doc === 'tsv' || def.doc === 'tsvPower'
+    const moves = def.die !== undefined || BASE_PARTS.has(def.doc) || def.doc === 'tsv' || def.doc === 'tsvPower' || def.doc === 'stack'
     if (settleMode) rig.flyTo(focusFor(def), 0.001)
     else if (!moves) rig.flyTo(focusFor(def))
     else {
@@ -491,7 +500,33 @@ async function boot(): Promise<void> {
     flyToId(id)
   }
 
-  bus.on('select', ({ id }) => select(id))
+  /**
+   * A click selects and zooms: the camera flies to whatever was clicked, so
+   * one click on the GPU or on a stack brings its details into view. Clicking
+   * a block on the die already selected pins it and moves in on that spot.
+   */
+  bus.on('select', ({ id: hit }) => {
+    // A die of a closed stack stands for its stack: the first click opens the
+    // stack and frames all sixteen layers; a die is picked from the open stack.
+    let id = hit
+    const hitDef = hit ? registry.get(hit) : undefined
+    if (hitDef?.doc === 'coreDie' && hitDef.stack !== undefined && state.explodeTarget[hitDef.stack] < 0.3) {
+      state.explodeTarget[hitDef.stack] = 0.65
+      id = `stack.${hitDef.stack}`
+    }
+    const same = id === selected
+    const pinBefore = pinnedSb
+    const at = hoverSb >= 0 ? hoverPoint.clone() : null
+    select(id)
+    if (!id) return
+    if (!same) flyToId(id)
+    else if (at && pinnedSb >= 0 && pinnedSb !== pinBefore) {
+      cancelFlight()
+      const def = registry.get(id)
+      const site = def?.stack !== undefined ? STACK_SITES[def.stack] : null
+      rig.flyTo({ target: [at.x, at.y, at.z], distance: 62, dir: [site ? -site.inward * 0.35 : 0.3, 1, 0.5] })
+    }
+  })
   bus.on('hover', ({ id }) => picker.setHovered(id))
   bus.on('focus', ({ id }) => {
     if (!id || !registry.get(id)) return
@@ -663,6 +698,7 @@ async function boot(): Promise<void> {
   /** the followed session's pages per superblock, for the block tip */
   const followMine = new Map<number, number>()
   /** block under the cursor, block pinned for the page view, and erase-count range picked in the histogram */
+  const hoverPoint = new THREE.Vector3()
   let hoverSb = -1
   let pinnedSb = -1
   let wearSel: { lo: number; hi: number } | null = null
@@ -701,6 +737,77 @@ async function boot(): Promise<void> {
     followMine.clear()
     applyHighlight()
   }
+  /* ---- the trail: where the reader is, and the way back out ------------------------ */
+  /** The component one level out from `def`: its stack, or the GPU die; null at the top. */
+  function parentOf(def: ComponentDef): string | null {
+    if (def.district === 'gpu') return def.id === 'gpu' ? null : 'gpu'
+    if (def.district === 'stack' && def.stack !== undefined && def.id !== `stack.${def.stack}`) return `stack.${def.stack}`
+    return null
+  }
+  /** Esc, and the trail's steps: one level back out, ending at the starting view. */
+  function stepBack(): void {
+    const def = selected ? registry.get(selected) : undefined
+    if (!def) return
+    if (pinnedSb >= 0) {
+      pinnedSb = -1
+      applyHighlight()
+      inspector.refreshExtra()
+      flyToId(def.id)
+      return
+    }
+    const up = parentOf(def)
+    if (up && registry.get(up)) bus.emit('focus', { id: up })
+    else {
+      select(null)
+      home()
+    }
+  }
+  let trailKey = ''
+  function syncTrail(): void {
+    const key = `${selected}|${pinnedSb}|${tour.active}|${state.memory}`
+    if (key === trailKey) return
+    trailKey = key
+    trail.setVisible(!tour.active)
+    const def = selected ? registry.get(selected) : undefined
+    if (!def) {
+      trail.set([], t('trail.hint.top'))
+      return
+    }
+    const crumbs: Crumb[] = [
+      {
+        label: t('trail.package'),
+        go: () => {
+          select(null)
+          home()
+        },
+      },
+    ]
+    const up = parentOf(def)
+    const upDef = up ? registry.get(up) : undefined
+    if (upDef) crumbs.push({ label: upDef.name(), go: () => bus.emit('focus', { id: upDef.id }) })
+    crumbs.push({
+      label: def.name(),
+      go: () => {
+        pinnedSb = -1
+        applyHighlight()
+        inspector.refreshExtra()
+        flyToId(def.id)
+      },
+    })
+    if (pinnedSb >= 0) crumbs.push({ label: t('trail.block', { b: pinnedSb % BLOCKS }) })
+    const hint =
+      pinnedSb >= 0
+        ? t('trail.hint.block')
+        : def.doc === 'coreDie'
+          ? t('trail.hint.die')
+          : def.doc === 'stack'
+            ? t('trail.hint.stack')
+            : def.district === 'gpu'
+              ? t('trail.hint.gpu')
+              : t('trail.hint.other')
+    trail.set(crumbs, hint)
+  }
+
   /** Pin a block of a core die, as clicking it does. */
   function pinBlock(stack: number, die: number, block: number): void {
     hoverSb = domainOfDie(stack, die) * BLOCKS + block
@@ -844,6 +951,8 @@ async function boot(): Promise<void> {
 
   /* ---- UI, rebuilt on a language change -------------------------------------------- */
   let hud!: Hud
+  let trail!: Trail
+  let search!: Search
   let scope!: BlockScope
   let inspector!: Inspector
   let panel!: SimPanel
@@ -872,6 +981,7 @@ async function boot(): Promise<void> {
       focusStack,
       tour: () => tour.start(),
       share: () => void share(),
+      search: () => search.open(),
     })
     panel = createSimPanel(hud.bottom, hud.leftCol, hud.rightCol, scenario, {
       togglePlay: () => {
@@ -905,6 +1015,12 @@ async function boot(): Promise<void> {
     inspector = createInspector(hudRoot, registry, bus)
     inspector.setExtra(blockStats)
     inspector.onFocus((id) => flyToId(id))
+    trail = createTrail()
+    hud.bottom.prepend(trail.root)
+    trailKey = ''
+    search?.root.remove()
+    search = createSearch(registry, (id) => bus.emit('focus', { id }))
+    hudRoot.append(search.root)
     tour = createTour(hud.bottom, {
       home,
       overview,
@@ -993,8 +1109,31 @@ async function boot(): Promise<void> {
     } else if (k === 'v') {
       state.verticalScaleTarget = state.verticalScaleTarget > 1.01 ? 1 : DEFAULT_VERTICAL_SCALE
       hud.sync()
-    } else if (k === 'escape') select(null)
-    else if (k >= '1' && k <= '6') focusStack(Number(k) - 1)
+    } else if (k === 'escape') stepBack()
+    else if (k === '/') {
+      e.preventDefault()
+      search.open()
+    } else if (k === 'arrowup' || k === 'arrowdown') {
+      // with a core die selected: the die above or below it
+      const def = selected ? registry.get(selected) : undefined
+      if (def?.doc === 'coreDie' && def.stack !== undefined && def.die !== undefined) {
+        const d = def.die + (k === 'arrowup' ? 1 : -1)
+        if (d >= 0 && d < HBF.diesPerStack) {
+          e.preventDefault()
+          bus.emit('focus', { id: `stack.${def.stack}.die.${d}` })
+        }
+      }
+    } else if (k === 'arrowleft' || k === 'arrowright') {
+      // with a block pinned: the block before or after it
+      const def = selected ? registry.get(selected) : undefined
+      if (pinnedSb >= 0 && def?.stack !== undefined && def.die !== undefined) {
+        const b = (pinnedSb % BLOCKS) + (k === 'arrowright' ? 1 : -1)
+        if (b >= 0 && b < BLOCKS) {
+          e.preventDefault()
+          pinBlock(def.stack, def.die, b)
+        }
+      }
+    } else if (k >= '1' && k <= '6') focusStack(Number(k) - 1)
   })
 
   /* ---- start-up view from the URL ---------------------------------------------- */
@@ -1092,6 +1231,7 @@ async function boot(): Promise<void> {
       refreshFollow()
       const hb = sim.hbm()
       hbmStack.setFill(hb.used, hb.budget)
+      syncTrail()
       if (pinnedSb >= 0) scope.update(sim, pinnedSb, follow?.id ?? -1)
       panel.update(sim, playing, speed, load, simView.wearRange, { cmp: simB, cmpBehind: simB !== null && simB.now < sim.now - cmpTolerance(), follow, wearSel, skipTarget: skipping === sim ? skipTarget : 0 })
       // the selected die's statistics and the block under a resting cursor are live too
