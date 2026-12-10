@@ -1885,3 +1885,36 @@ button {
     display: none;
   }
 }
+
+/* ---------------------------------------------------------------- sparkline readout */
+.spark {
+  cursor: crosshair;
+}
+
+.spark__mark {
+  stroke: var(--ink);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.sparktip {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 60;
+  padding: 3px 8px;
+  background: var(--panel-solid);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  font-family: var(--f-mono);
+  font-size: 11px;
+  color: var(--ink);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.sparktip[hidden] {
+  display: none;
+}

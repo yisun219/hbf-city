@@ -404,10 +404,9 @@ export const STRINGS: Record<string, [string, string]> = {
   'comp.ucie.role': ['16 host channels · GPU to stack {s}', '16 个主机通道 · GPU 到堆叠 {s}'],
 
   /* ---- history, CSV, share ---- */
-  'spark.title': ['From 00:00:00 to {t}: lowest {lo}, highest {hi}', '从 00:00:00 到 {t}：最低 {lo}，最高 {hi}'],
   'mc.spark': [
-    'Each tile’s line runs from the start of the run to now, on simulated time; its own scale starts at zero (write amplification at 1). The band under the capacity bar is the same four shares over time.',
-    '每个格子里的细线是从开始到现在的走势，横轴是仿真时间，纵轴从 0 起（写放大从 1 起）。容量条下面的色带是同样四种占比随时间的变化。',
+    'Each tile’s line runs from the start of the run to now, on simulated time; its own scale starts at zero (write amplification at 1); move the pointer along a line to read the value at that moment. The band under the capacity bar is the same four shares over time.',
+    '每个格子里的细线是从开始到现在的走势，横轴是仿真时间，纵轴从 0 起（写放大从 1 起）；把鼠标移到细线上，能读出那个时刻的数值。容量条下面的色带是同样四种占比随时间的变化。',
   ],
   'caphist.aria': ['KV capacity shares over time', 'KV 容量占比随时间的变化'],
   'caphist.title': ['From 00:00:00 to {t}, top to bottom: valid, awaiting erase, open, free', '从 00:00:00 到 {t}，自上而下：有效、待擦除、未写满、空闲'],

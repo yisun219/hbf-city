@@ -209,20 +209,58 @@ interface Spark {
   draw(h: History, key: SeriesKey, floor?: number): void
 }
 
-/** A sparkline of one series since t = 0; its tooltip gives the span and the range. */
+/** One floating readout shared by every sparkline. */
+let sparkTip: HTMLElement | null = null
+function showSparkTip(text: string, x: number, y: number): void {
+  if (!sparkTip) {
+    sparkTip = el('div', { class: 'sparktip', role: 'tooltip' })
+    document.body.append(sparkTip)
+  }
+  sparkTip.textContent = text
+  sparkTip.hidden = false
+  const w = sparkTip.offsetWidth
+  sparkTip.style.transform = `translate(${Math.round(Math.max(4, Math.min(window.innerWidth - w - 4, x - w / 2)))}px, ${Math.round(y - 30)}px)`
+}
+function hideSparkTip(): void {
+  if (sparkTip) sparkTip.hidden = true
+}
+
+/**
+ * A sparkline of one series since t = 0. Moving the pointer along it reads
+ * out the value at that moment of the run; a marker follows the pointer.
+ */
 function spark(fmt: (v: number) => string): Spark {
   const root = svgEl('svg', { class: 'spark', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' })
   const area = svgEl('path', { class: 'spark__area' })
   const line = svgEl('path', { class: 'spark__line' })
-  const tip = svgEl('title')
-  root.append(tip, area, line)
+  const mark = svgEl('line', { class: 'spark__mark', y1: '0', y2: String(SH), visibility: 'hidden' })
+  root.append(area, line, mark)
+  let cur: { h: History; key: SeriesKey } | null = null
+  root.addEventListener('mousemove', (e) => {
+    if (!cur || cur.h.n < 2) return
+    const r = root.getBoundingClientRect()
+    const h = cur.h
+    const tEnd = h.time(h.n - 1)
+    const at = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * tEnd
+    // samples are evenly spaced from t = 0
+    const i = Math.max(0, Math.min(h.n - 1, Math.round(at / h.interval)))
+    const x = ((h.time(i) / tEnd) * SW).toFixed(2)
+    mark.setAttribute('x1', x)
+    mark.setAttribute('x2', x)
+    mark.setAttribute('visibility', 'visible')
+    showSparkTip(`${clock(h.time(i))} · ${fmt(h.value(cur.key, i))}`, e.clientX, r.top)
+  })
+  root.addEventListener('mouseleave', () => {
+    mark.setAttribute('visibility', 'hidden')
+    hideSparkTip()
+  })
   return {
     root,
     draw(h, key, floor = 0) {
+      cur = { h, key }
       if (h.n < 2) {
         line.setAttribute('d', '')
         area.setAttribute('d', '')
-        tip.textContent = ''
         return
       }
       const tEnd = h.time(h.n - 1)
@@ -230,14 +268,6 @@ function spark(fmt: (v: number) => string): Spark {
       const d = linePath(h, key, tEnd, lo, hi)
       line.setAttribute('d', d)
       area.setAttribute('d', `${d}L${SW} ${SH}L0 ${SH}Z`)
-      let mn = Infinity
-      let mx = -Infinity
-      for (let i = 0; i < h.n; i++) {
-        const v = h.value(key, i)
-        mn = Math.min(mn, v)
-        mx = Math.max(mx, v)
-      }
-      tip.textContent = t('spark.title', { t: clock(tEnd), lo: fmt(mn), hi: fmt(mx) })
     },
   }
 }
