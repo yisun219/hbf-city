@@ -78,7 +78,7 @@ export function createActivity(): Activity {
         for (let d = 0; d < store.domains; d++) {
           let e = 0
           const base = d * HBF.blocksPerPlane
-          for (let b = store.weightRows; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
+          for (let b = 0; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
           const dies = table[d]
           for (let j = 0; j < dies.length; j++) {
             const die = dies[j]
@@ -123,7 +123,7 @@ export function createActivity(): Activity {
       for (let d = 0; d < store.domains; d++) {
         let e = 0
         const base = d * HBF.blocksPerPlane
-        for (let b = store.weightRows; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
+        for (let b = 0; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
         for (const die of table[d]) lastErase[die] = e
       }
     },

@@ -16,7 +16,7 @@ import type { OccupancyAtlas } from './occupancy'
  *   state view  weights amber · open block light blue · closed blocks from
  *               blue (all pages valid) to pink (all invalid) · free grey
  *   wear view   erase count on a single-hue orange ramp (log scale) from 0 to
- *               the most-erased KV block; weight blocks, which never erase,
+ *               the most-erased block; weight blocks that were never erased
  *               are neutral grey and sit outside the ramp
  *
  * An erase flashes the erased block row bright for a moment, so a storm of
@@ -30,12 +30,18 @@ export type BlockView = 'state' | 'wear'
 
 export interface SimView {
   mode: BlockView
+  /** flash a block when it is erased; off while fast-forwarding, when hours of erases land in one frame */
+  flashErases: boolean
   /** apply the store's dirty list (and a periodic wear repaint) */
   update(store: Store, nowMs: number): void
   repaintAll(store: Store): void
   setPalette(mode: ThemeMode, p: Palette): void
-  /** superblocks of a followed session, or null; repaints what changed */
-  setHighlight(store: Store, sbs: readonly number[] | null): void
+  /**
+   * Superblocks to paint in the follow colour (a followed session's blocks, a
+   * wear range, a pinned block), or null; repaints what changed. With `dim`
+   * every other block fades toward the free colour.
+   */
+  setHighlight(store: Store, sbs: readonly number[] | null, dim?: boolean): void
   /** erase-count range of the last wear repaint, for the legend */
   readonly wearRange: { min: number; max: number }
 }
@@ -67,6 +73,13 @@ function ramp(t: number, out: number[]): void {
 
 const rgb = (hex: number): [number, number, number] => [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255]
 
+const _css = [0, 0, 0]
+/** CSS colour of an erase count on the wear ramp of the current mode, as the blocks are painted (log scale up to `max`). */
+export function wearCss(erases: number, max: number): string {
+  ramp(Math.log1p(erases) / Math.log1p(Math.max(1, max)), _css)
+  return `rgb(${Math.round(_css[0])}, ${Math.round(_css[1])}, ${Math.round(_css[2])})`
+}
+
 export function createSimView(atlas: OccupancyAtlas): SimView {
   let night = true
   let weights = rgb(0)
@@ -80,6 +93,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
   let hl = new Uint8Array(0)
   let hlList: number[] = []
   let hlOn = false
+  let hlDim = true
   /** share of the way a non-followed block moves toward the free colour */
   const DIM = 0.72
   const wearRange = { min: 0, max: 0 }
@@ -105,7 +119,8 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       g = flashRgb[1]
       b = flashRgb[2]
       glow = 1
-    } else if (view.mode === 'wear' && st !== SbState.Weights) {
+    } else if (view.mode === 'wear' && (st !== SbState.Weights || store.erase[sb] > 0)) {
+      // a weight block that rotation moved onto a worn block shows that block's wear
       // log scale: a few hot blocks would otherwise squash everything else to blue
       const t = Math.log1p(store.erase[sb]) / Math.log1p(Math.max(1, wearRange.max))
       ramp(t, tmp)
@@ -149,7 +164,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
         g = followC[1]
         b = followC[2]
         glow = 0.9
-      } else {
+      } else if (hlDim) {
         r += (free[0] - r) * DIM
         g += (free[1] - g) * DIM
         b += (free[2] - b) * DIM
@@ -171,8 +186,9 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
     let min = Infinity
     let max = 0
     for (let sb = 0; sb < store.superblocks; sb++) {
-      if (store.state[sb] === SbState.Weights) continue
       const e = store.erase[sb]
+      // a weight block counts once rotation has put it on an erased block
+      if (store.state[sb] === SbState.Weights && e === 0) continue
       if (e < min) min = e
       if (e > max) max = e
     }
@@ -182,6 +198,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
 
   const view: SimView = {
     mode: 'state',
+    flashErases: true,
     wearRange,
     update(store, nowMs) {
       if (seen.length !== store.superblocks) syncSeen(store)
@@ -198,7 +215,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
           const sb = store.dirty[i]
           const erased = store.erase[sb] !== seen[sb]
           seen[sb] = store.erase[sb]
-          if (erased && view.mode === 'state') {
+          if (erased && view.mode === 'state' && view.flashErases) {
             flashing.set(sb, nowMs + FLASH_MS)
             paint(store, sb, true)
           } else if (!flashing.has(sb)) paint(store, sb)
@@ -217,11 +234,13 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       }
       atlas.flush(nowMs)
     },
-    setHighlight(store, sbs) {
+    setHighlight(store, sbs, dim = true) {
       if (hl.length !== store.superblocks) hl = new Uint8Array(store.superblocks)
       const was = hlOn
+      const wasDim = hlDim
       hlOn = sbs !== null
-      if (was !== hlOn) {
+      hlDim = dim
+      if (was !== hlOn || (hlOn && wasDim !== dim)) {
         hl.fill(0)
         if (sbs) for (const sb of sbs) hl[sb] = 1
         hlList = sbs ? [...sbs] : []
@@ -229,6 +248,17 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
         return
       }
       if (!sbs) return
+      // the same set as last time: nothing to repaint (dirty blocks repaint themselves)
+      if (sbs.length === hlList.length) {
+        let same = true
+        for (let i = 0; i < sbs.length; i++) {
+          if (sbs[i] !== hlList[i]) {
+            same = false
+            break
+          }
+        }
+        if (same) return
+      }
       // repaint only the blocks that joined or left the set
       const old = hlList
       for (const sb of old) hl[sb] = 0

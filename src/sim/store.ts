@@ -45,10 +45,32 @@ import { HBF } from '../core/hbf-spec'
  * with the most free blocks, and if none has room it is refused and stays in
  * base-die SRAM until eviction frees space.
  *
- * Free superblocks are taken in queue order and nothing here looks at erase
- * counts: this store shows what wear looks like without wear leveling, which
- * OCP §11.4 recommends enabling in the base die or the host. Weights are never
- * moved, so their blocks are never erased.
+ * Wear. Except under TAMER, free superblocks are taken in queue order and
+ * nothing looks at erase counts: that is what wear looks like without wear
+ * leveling, which OCP §11.4 recommends enabling in the base die or the host,
+ * and weights are never moved, so their blocks are never erased.
+ *
+ * TAMER (arXiv 2611.40457) is a host-side wear-leveling scheme in three
+ * steps, offered here as its own ablation:
+ *   T1  session packing and garbage collection ('tail' placement, delayed
+ *       reclaim). A session writes blocks of its own; once it has no request
+ *       in flight it releases its partly written tail block, and the first
+ *       write of the next request that has no tail takes the oldest released
+ *       one. Reclaim takes entirely invalid blocks; only when none is left
+ *       does it copy out a block at most half valid, into a relocation block.
+ *   T2  wear-aware block selection: allocation takes the least erased free
+ *       block, reclaim the least erased entirely invalid block, and copy
+ *       victims are ranked by valid pages in steps of 5 % of a block, then
+ *       by erase count.
+ *   T3  rotation: every 24 hours each plane's four least erased weight
+ *       blocks swap with its most erased resting blocks, when that evens
+ *       wear out.
+ * TAMER chooses blocks per plane; this store's unit is a block row of a
+ * domain (one block on each of its planes), so its per-plane rules run per
+ * domain here. Four block rows per domain are four blocks per plane.
+ *
+ * With `trackPages`, the store also records which session owns every stripe-
+ * page, so a block can be shown page by page.
  * ==========================================================================*/
 
 export const DIES = HBF.stacksPerGpu * HBF.diesPerStack
@@ -70,18 +92,22 @@ export enum SbState {
 }
 
 /** Which open superblock a host write goes to. */
-export type Placement = 'shared' | 'label' | 'session'
+export type Placement = 'shared' | 'label' | 'session' | 'tail'
 /** When the space of evicted KV is reclaimed. */
 export type ReclaimTiming = 'immediate' | 'delayed'
 
 export interface PolicySpec {
   place: Placement
   reclaim: ReclaimTiming
+  /** allocation and reclaim take the least erased block (TAMER T2) */
+  wearAware?: boolean
+  /** weight blocks swap with worn resting blocks every ROTATE_PERIOD_S (TAMER T3) */
+  rotate?: boolean
   /** heading the scenario card lists it under (i18n key) */
-  group: 'pg.hbflex' | 'pg.other'
+  group: 'pg.hbflex' | 'pg.other' | 'pg.tamer'
 }
 
-export type PolicyId = 'arrival' | 'hbflex-pack' | 'hbflex' | 'greedy' | 'flashaccel'
+export type PolicyId = 'arrival' | 'hbflex-pack' | 'hbflex' | 'greedy' | 'flashaccel' | 'tamer-pack' | 'tamer-wear' | 'tamer'
 
 /**
  * Block-allocation policies, in the order the scenario card lists them. The
@@ -95,6 +121,10 @@ export const POLICIES: Record<PolicyId, PolicySpec> = {
   hbflex: { place: 'label', reclaim: 'delayed', group: 'pg.hbflex' },
   greedy: { place: 'shared', reclaim: 'delayed', group: 'pg.other' },
   flashaccel: { place: 'session', reclaim: 'immediate', group: 'pg.other' },
+  // TAMER's three steps, as its evaluation adds them (arXiv 2611.40457)
+  'tamer-pack': { place: 'tail', reclaim: 'delayed', group: 'pg.tamer' },
+  'tamer-wear': { place: 'tail', reclaim: 'delayed', wearAware: true, group: 'pg.tamer' },
+  tamer: { place: 'tail', reclaim: 'delayed', wearAware: true, rotate: true, group: 'pg.tamer' },
 }
 
 /** Delayed reclaim thresholds, as fractions of a domain's KV superblocks. */
@@ -112,6 +142,13 @@ export const MAX_OPEN = 8
 export const GC_RESERVE = 2
 /** A GC victim must be at least this stale: copying out a nearly full block frees almost nothing. */
 export const VICTIM_MAX_VALID = Math.floor(PAGES_PER_SB * 0.75)
+/** TAMER copies out only blocks at most half valid (§III-B), ranked in steps of 5 % of a block (§III-C). */
+export const TAMER_VICTIM_MAX_VALID = Math.floor(PAGES_PER_SB * 0.5)
+export const TAMER_VALID_STEP = Math.round(PAGES_PER_SB * 0.05)
+/** TAMER rotation (§III-D): every 24 hours, four weight blocks per plane, onto resting blocks at most 5 % valid. */
+export const ROTATE_PERIOD_S = 24 * 3600
+export const ROTATE_BLOCKS = 4
+export const ROTATE_TARGET_MAX_VALID = Math.floor(PAGES_PER_SB * 0.05)
 /** Open-block key of the delayed shared log's GC copies; placement keys (labels, session ids) are never negative. */
 const GC_KEY = -1
 
@@ -150,6 +187,8 @@ export interface StoreStats {
   maxErase: number
   /** stripe-pages a write asked for and could not place (they stay in SRAM) */
   refusedPages: number
+  /** weight superblocks moved by rotation */
+  rotated: number
 }
 
 export interface Store {
@@ -189,6 +228,20 @@ export interface Store {
   invalidate(reqs: readonly number[], now: number): void
   /** Background reclamation (delayed policies). Returns erases performed. */
   reclaim(now: number): number
+  /** A session has no request in flight: under tail placement its tail block is released for others to fill. */
+  release(session: number): void
+  /** One round of weight rotation (policies with `rotate`). Returns the swaps made. */
+  rotate(now: number): number
+  /** weight superblocks rewritten per domain since the last drain (rotation) */
+  readonly domRotate: Float64Array
+  /**
+   * Owner of every stripe-page of superblock `sb`, for `trackPages` stores:
+   * a session id for a valid page, -1 for an invalid or unwritten one (pages
+   * from `written[sb]` on are unwritten). Null without tracking, or for weights.
+   */
+  pageOwners(sb: number): Int32Array | null
+  /** what an open superblock is open for: a label, a session, GC copies, anyone (a released tail) or the shared log; null if not open */
+  openInfo(sb: number): { kind: 'label' | 'session' | 'gc' | 'released' | 'log'; key: number } | null
   pagesOf(req: number): number
   /** call `fn` once per run of request `req`: its pages in superblock `sb` */
   runsOf(req: number, fn: (sb: number, pages: number) => void): void
@@ -197,7 +250,13 @@ export interface Store {
   check(): void
 }
 
-export function createStore(policy: PolicyId, weightBytes: number, width: InterleaveWidth = 4, hbfStacks: number = HBF.stacksPerGpu): Store {
+export function createStore(
+  policy: PolicyId,
+  weightBytes: number,
+  width: InterleaveWidth = 4,
+  hbfStacks: number = HBF.stacksPerGpu,
+  trackPages = false,
+): Store {
   /** dies of the HBF stacks; a hybrid package has fewer, on the first sites */
   const dies = hbfStacks * HBF.diesPerStack
   const spec = POLICIES[policy]
@@ -227,7 +286,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   const freeLen = new Int32Array(domains)
   const open: Map<number, number>[] = Array.from({ length: domains }, () => new Map())
 
-  const stats: StoreStats = { hostPages: 0, gcPages: 0, erases: 0, validPages: 0, writtenPages: 0, maxErase: 0, refusedPages: 0 }
+  const stats: StoreStats = { hostPages: 0, gcPages: 0, erases: 0, validPages: 0, writtenPages: 0, maxErase: 0, refusedPages: 0, rotated: 0 }
   const domProgram = new Float64Array(domains)
   const domErase = new Float64Array(domains)
   const domGc = new Float64Array(domains)
@@ -256,6 +315,23 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   const reqHead = new Map<number, number>()
   /** placement key of every request with pages: its label or session */
   const reqKey = new Map<number, number>()
+  /** session of every request with pages */
+  const reqSession = new Map<number, number>()
+  /** owner session of every stripe-page, -1 if none (only with trackPages) */
+  const owner = trackPages ? new Int32Array(N * PAGES_PER_SB).fill(-1) : null
+  const domRotate = new Float64Array(domains)
+
+  /* ---- tail placement (TAMER T1) -------------------------------------------- */
+  const tail = spec.place === 'tail'
+  /** released tail blocks per domain, oldest first */
+  const released: number[][] = tail ? Array.from({ length: domains }, () => []) : []
+  /** sessions that have written since they last released: they take fresh blocks, not released tails */
+  const active = new Set<number>()
+  /** open blocks of each active session (its home domain, and any it spilled to) */
+  const sessionOpen = new Map<number, number[]>()
+  /** map key of a released tail: unique per block, never a session id or the GC key */
+  const releasedKey = (sb: number) => -(sb + 2)
+  const isReleased = (sb: number) => tail && state[sb] === SbState.Open && openKey[sb] === releasedKey(sb)
 
   function grow(): void {
     const n = cap * 2
@@ -311,12 +387,46 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   }
 
   /* ---- free superblocks ------------------------------------------------------- */
-  function takeFree(d: number): number {
-    if (freeLen[d] === 0) return -1
-    const b = freeQ[d * BLOCKS + freeHead[d]]
+  /** Move the free-queue entry at offset `at` to the head, then pop it. */
+  function popFree(d: number, at: number): number {
+    const base = d * BLOCKS
+    const hi = base + freeHead[d]
+    const ci = base + ((freeHead[d] + at) % BLOCKS)
+    const b = freeQ[ci]
+    freeQ[ci] = freeQ[hi]
     freeHead[d] = (freeHead[d] + 1) % BLOCKS
     freeLen[d]--
-    return d * BLOCKS + b
+    return base + b
+  }
+
+  function takeFree(d: number): number {
+    if (freeLen[d] === 0) return -1
+    if (!spec.wearAware) return popFree(d, 0)
+    // TAMER T2: the least erased free block of the domain
+    const base = d * BLOCKS
+    let at = 0
+    let best = Infinity
+    for (let i = 0; i < freeLen[d]; i++) {
+      const e = erase[base + freeQ[base + ((freeHead[d] + i) % BLOCKS)]]
+      if (e < best) {
+        best = e
+        at = i
+      }
+    }
+    return popFree(d, at)
+  }
+
+  /** Take a specific free superblock out of the queue (rotation). */
+  function removeFree(sb: number): void {
+    const d = Math.floor(sb / BLOCKS)
+    const base = d * BLOCKS
+    for (let i = 0; i < freeLen[d]; i++) {
+      if (freeQ[base + ((freeHead[d] + i) % BLOCKS)] === sb % BLOCKS) {
+        popFree(d, i)
+        return
+      }
+    }
+    throw new Error(`sb ${sb}: not in the free queue`)
   }
 
   function putFree(sb: number): void {
@@ -356,6 +466,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     }
     stats.writtenPages -= written[sb]
     stats.validPages -= valid[sb]
+    if (owner) owner.fill(-1, sb * PAGES_PER_SB, sb * PAGES_PER_SB + written[sb])
     written[sb] = 0
     valid[sb] = 0
     erase[sb]++
@@ -367,10 +478,24 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     mark(sb)
   }
 
-  function openFor(d: number, key: number, gc: boolean): number {
+  function openFor(d: number, key: number, gc: boolean, mayAdopt = false): number {
     const m = open[d]
     const cur = m.get(key)
     if (cur !== undefined) return cur
+    if (tail && mayAdopt) {
+      // TAMER T1: the first write of a request whose session has no tail
+      // fills the oldest tail block another session released
+      const q = released[d]
+      while (q.length) {
+        const sb = q.shift()!
+        if (state[sb] !== SbState.Open || openKey[sb] !== releasedKey(sb)) continue
+        m.delete(openKey[sb])
+        openKey[sb] = key
+        m.set(key, sb)
+        noteOpen(key, sb)
+        return sb
+      }
+    }
     const reserved = delayed && !gc && freeLen[d] <= GC_RESERVE
     if (spec.place === 'label') {
       // HBFlex §5.4: with no block for this interval, open a free block for
@@ -398,23 +523,34 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     state[sb] = SbState.Open
     openKey[sb] = key
     m.set(key, sb)
+    if (tail && !gc) noteOpen(key, sb)
     mark(sb)
     return sb
+  }
+
+  function noteOpen(session: number, sb: number): void {
+    const list = sessionOpen.get(session)
+    if (list) list.push(sb)
+    else sessionOpen.set(session, [sb])
   }
 
   const reclaiming = new Uint8Array(domains)
 
   /** Append pages for a request in one domain. Returns pages that did not fit. */
-  function program(req: number, d: number, key: number, pages: number, now: number, gc: boolean): number {
+  function program(req: number, d: number, key: number, pages: number, now: number, gc: boolean, adopt = false): number {
     let left = pages
+    // only the first block of a write may be a released tail; the rest are fresh
+    let mayAdopt = adopt
     while (left > 0) {
-      let sb = openFor(d, key, gc)
+      let sb = openFor(d, key, gc, mayAdopt)
       if (sb < 0 && delayed && !reclaiming[d]) {
         reclaimDomain(d, now, true)
-        sb = openFor(d, key, gc)
+        sb = openFor(d, key, gc, mayAdopt)
       }
       if (sb < 0) break
+      mayAdopt = false
       const take = Math.min(left, PAGES_PER_SB - written[sb])
+      if (owner) owner.fill(reqSession.get(req) ?? req, sb * PAGES_PER_SB + written[sb], sb * PAGES_PER_SB + written[sb] + take)
       written[sb] += take
       valid[sb] += take
       stats.writtenPages += take
@@ -454,7 +590,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   function gcRoom(d: number): number {
     let tails = 0
     if (spec.place === 'label') for (const sb of open[d].values()) tails += PAGES_PER_SB - written[sb]
-    else if (spec.place === 'shared') {
+    else if (spec.place === 'shared' || tail) {
       const cur = open[d].get(gcKey)
       if (cur !== undefined) tails = PAGES_PER_SB - written[cur]
     }
@@ -486,7 +622,8 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     }
     for (let i = 0; i < reqs.length; i++) {
       // a copy keeps its request's label or session; a shared log's copies go to its GC stream
-      const key = spec.place === 'shared' ? gcKey : (reqKey.get(reqs[i]) ?? 0)
+      // TAMER copies into a relocation block of the same plane
+      const key = spec.place === 'shared' || tail ? gcKey : (reqKey.get(reqs[i]) ?? 0)
       let left = program(reqs[i], d, key, pages[i], now, true)
       if (left > 0) {
         const alt = mostFree(d)
@@ -499,17 +636,26 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
   }
 
   /**
-   * The least-valid closed superblock of domain `d` (greedy), if it is at
-   * least a quarter stale and its pages fit in `room`; -1 otherwise.
+   * The closed superblock of domain `d` to copy out, if its pages fit in
+   * `room`; -1 otherwise. Greedy: the least valid, at least a quarter stale.
+   * TAMER: at most half valid, the least valid first; with wear-aware
+   * selection, valid pages count in steps of 5 % of a block and ties go to
+   * the least erased.
    */
   function pickVictim(d: number, room: number): number {
     let pick = -1
-    let best = Math.min(VICTIM_MAX_VALID, room) + 1
-    for (let b = weightRows; b < BLOCKS; b++) {
+    const limit = Math.min(tail ? TAMER_VICTIM_MAX_VALID : VICTIM_MAX_VALID, room)
+    let best = Infinity
+    let bestErase = Infinity
+    for (let b = 0; b < BLOCKS; b++) {
       const sb = d * BLOCKS + b
-      if (state[sb] === SbState.Closed && valid[sb] < best) {
+      // closed blocks, and under tail placement released tails nobody is writing
+      if ((state[sb] !== SbState.Closed && !isReleased(sb)) || valid[sb] > limit || written[sb] === 0) continue
+      const v = spec.wearAware ? Math.floor(valid[sb] / TAMER_VALID_STEP) : valid[sb]
+      if (v < best || (v === best && spec.wearAware && erase[sb] < bestErase)) {
         pick = sb
-        best = valid[sb]
+        best = v
+        bestErase = erase[sb]
       }
     }
     return pick
@@ -526,15 +672,33 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
       let n = 0
       let copies = 0
       while (freeLen[d] < stopAt) {
-        // entirely invalid closed superblocks first, oldest first: nothing to copy
+        // entirely invalid closed superblocks first: nothing to copy. Oldest
+        // first, or with wear-aware selection the least erased first, which
+        // leaves the most erased ones resting once enough blocks are free
         let pick = -1
         let pickT = Infinity
-        for (let b = weightRows; b < BLOCKS; b++) {
+        for (let b = 0; b < BLOCKS; b++) {
           const sb = d * BLOCKS + b
-          if (state[sb] === SbState.Closed && valid[sb] === 0 && closedAt[sb] < pickT) {
+          if (state[sb] !== SbState.Closed || valid[sb] !== 0) continue
+          const rank = spec.wearAware ? erase[sb] : closedAt[sb]
+          if (rank < pickT) {
             pick = sb
-            pickT = closedAt[sb]
+            pickT = rank
           }
+        }
+        // then a released tail block with no valid page left: nobody is
+        // writing it, and waiting for a new request to fill it would hold
+        // its free pages back
+        if (pick < 0 && tail) {
+          for (let b = 0; b < BLOCKS; b++) {
+            const sb = d * BLOCKS + b
+            if (!isReleased(sb) || valid[sb] !== 0 || written[sb] === 0) continue
+            if (erase[sb] < pickT) {
+              pick = sb
+              pickT = erase[sb]
+            }
+          }
+          if (pick >= 0) closeSb(pick, now)
         }
         if (pick >= 0) {
           eraseSb(pick)
@@ -557,12 +721,17 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
 
   /* ---- public ------------------------------------------------------------------ */
   function write(req: number, d: number, label: number, pages: number, now: number, session = req): number {
-    const key = spec.place === 'label' ? label : spec.place === 'session' ? session : 0
+    const key = spec.place === 'label' ? label : spec.place === 'session' || tail ? session : 0
     reqKey.set(req, key)
-    let left = program(req, d, key, pages, now, false)
+    reqSession.set(req, session)
+    // a session that has not written since it released its tail may fill a released one
+    const adopt = tail && !active.has(session)
+    if (tail) active.add(session)
+    let left = program(req, d, key, pages, now, false, adopt)
     if (left > 0) {
       const alt = mostFree(d)
-      if (alt >= 0) left = program(req, alt, key, left, now, false)
+      // a write that spills into another domain fills a released tail there before opening a block
+      if (alt >= 0) left = program(req, alt, key, left, now, false, tail)
     }
     stats.refusedPages += left
     return left
@@ -574,9 +743,15 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     const touched: number[] = []
     for (const req of reqs) {
       let r = reqHead.get(req) ?? -1
+      const who = reqSession.get(req) ?? req
       while (r >= 0) {
         const n = nextR[r]
         const sb = runSb[r]
+        if (owner) {
+          // its pages are wherever this session's id stands in the block
+          const end = sb * PAGES_PER_SB + written[sb]
+          for (let i = sb * PAGES_PER_SB; i < end; i++) if (owner[i] === who) owner[i] = -1
+        }
         valid[sb] -= runPages[r]
         stats.validPages -= runPages[r]
         if (!touchedMark[sb]) {
@@ -588,6 +763,7 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
         r = n
       }
       reqKey.delete(req)
+      reqSession.delete(req)
     }
     for (const sb of touched) touchedMark[sb] = 0
     if (delayed) return
@@ -607,6 +783,83 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
       if (valid[sb] <= copyRoom(Math.floor(sb / BLOCKS))) collect(sb, now)
       // else: no room to copy into yet; the block stays and is reclaimed when it empties
     }
+  }
+
+  function release(session: number): void {
+    if (!tail) return
+    active.delete(session)
+    const list = sessionOpen.get(session)
+    if (!list) return
+    for (const sb of list) {
+      // filled, collected or already handed on since it was opened
+      if (state[sb] !== SbState.Open || openKey[sb] !== session) continue
+      const d = Math.floor(sb / BLOCKS)
+      open[d].delete(session)
+      openKey[sb] = releasedKey(sb)
+      open[d].set(openKey[sb], sb)
+      released[d].push(sb)
+      mark(sb)
+    }
+    sessionOpen.delete(session)
+  }
+
+  /**
+   * TAMER T3, one round. In every domain the four least erased weight blocks
+   * are paired with the most erased resting blocks (free, entirely invalid,
+   * or closed and at most 5 % valid), ranked by the erase count they will
+   * have once they hold weights. A pair swaps only if the target still ends
+   * up more erased than the source after the erase that returns the source
+   * to the KV cache.
+   */
+  function rotate(now: number): number {
+    if (!spec.rotate) return 0
+    let swaps = 0
+    const src: number[] = []
+    const tgt: number[] = []
+    const after = (sb: number) => erase[sb] + (state[sb] === SbState.Free ? 0 : 1)
+    for (let d = 0; d < domains; d++) {
+      src.length = 0
+      tgt.length = 0
+      for (let b = 0; b < BLOCKS; b++) {
+        const sb = d * BLOCKS + b
+        if (state[sb] === SbState.Weights) src.push(sb)
+        else if (state[sb] === SbState.Free || (state[sb] === SbState.Closed && valid[sb] <= ROTATE_TARGET_MAX_VALID)) tgt.push(sb)
+      }
+      src.sort((a, b) => erase[a] - erase[b] || a - b)
+      tgt.sort((a, b) => after(b) - after(a) || a - b)
+      const n = Math.min(ROTATE_BLOCKS, src.length, tgt.length)
+      for (let i = 0; i < n; i++) {
+        const from = src[i]
+        const to = tgt[i]
+        if (after(to) <= erase[from] + 1) break
+        if (state[to] === SbState.Closed) {
+          if (valid[to] > gcRoom(d)) continue
+          if (valid[to] > 0) collect(to, now)
+          else eraseSb(to)
+        }
+        // an earlier copy may have opened this block in the meantime
+        if (state[to] !== SbState.Free) continue
+        removeFree(to)
+        state[to] = SbState.Weights
+        written[to] = PAGES_PER_SB
+        valid[to] = PAGES_PER_SB
+        mark(to)
+        // the source goes back to the KV cache, erased before its first write
+        written[from] = 0
+        valid[from] = 0
+        erase[from]++
+        if (erase[from] > stats.maxErase) stats.maxErase = erase[from]
+        stats.erases++
+        domErase[d]++
+        state[from] = SbState.Free
+        putFree(from)
+        mark(from)
+        stats.rotated++
+        domRotate[d]++
+        swaps++
+      }
+    }
+    return swaps
   }
 
   function reclaim(now: number): number {
@@ -652,6 +905,23 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
       for (const sb of open[d].values()) if (state[sb] !== SbState.Open) throw new Error(`sb ${sb}: filed open but not open`)
     }
     if (queued !== free) throw new Error(`free queue ${queued} != free blocks ${free}`)
+    for (let d = 0; d < domains; d++) {
+      let wRows = 0
+      for (let b = 0; b < BLOCKS; b++) if (state[d * BLOCKS + b] === SbState.Weights) wRows++
+      if (wRows !== weightRows) throw new Error(`domain ${d}: ${wRows} weight blocks, not ${weightRows}`)
+    }
+    if (owner) {
+      for (let sb = 0; sb < N; sb++) {
+        if (state[sb] === SbState.Weights) continue
+        let owned = 0
+        for (let i = sb * PAGES_PER_SB; i < (sb + 1) * PAGES_PER_SB; i++) {
+          if (owner[i] < 0) continue
+          owned++
+          if (i - sb * PAGES_PER_SB >= written[sb]) throw new Error(`sb ${sb}: an unwritten page has an owner`)
+        }
+        if (owned !== valid[sb]) throw new Error(`sb ${sb}: ${owned} owned pages != valid ${valid[sb]}`)
+      }
+    }
     if (v !== stats.validPages) throw new Error(`validPages ${stats.validPages} != ${v}`)
     if (w !== stats.writtenPages) throw new Error(`writtenPages ${stats.writtenPages} != ${w}`)
   }
@@ -688,6 +958,22 @@ export function createStore(policy: PolicyId, weightBytes: number, width: Interl
     write,
     invalidate,
     reclaim,
+    release,
+    rotate,
+    domRotate,
+    pageOwners(sb) {
+      if (!owner || state[sb] === SbState.Weights) return null
+      return owner.subarray(sb * PAGES_PER_SB, (sb + 1) * PAGES_PER_SB)
+    },
+    openInfo(sb) {
+      if (state[sb] !== SbState.Open) return null
+      const key = openKey[sb]
+      if (key === GC_KEY) return { kind: 'gc', key }
+      if (key <= -2) return { kind: 'released', key }
+      if (spec.place === 'label') return { kind: 'label', key }
+      if (spec.place === 'session' || tail) return { kind: 'session', key }
+      return { kind: 'log', key }
+    },
     pagesOf,
     runsOf(req, fn) {
       for (let r = reqHead.get(req) ?? -1; r >= 0; r = nextR[r]) fn(runSb[r], runPages[r])

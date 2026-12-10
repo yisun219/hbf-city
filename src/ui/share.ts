@@ -24,6 +24,8 @@ export interface ShareState {
   /** simulated seconds so far */
   now: number
   selected: string | null
+  /** block pinned on the selected die, or null */
+  block: number | null
 }
 
 /** Longest replay a link asks for, matching main.ts's limit on `skip`. */
@@ -61,6 +63,7 @@ export function shareUrl(href: string, st: ShareState): string {
   const hours = Math.min(MAX_SKIP_HOURS, Math.floor(st.now / 60) / 60)
   if (hours > 0) p.set('skip', String(Math.round(hours * 1000) / 1000))
   if (st.selected) p.set('select', st.selected)
+  if (st.selected && st.block !== null) p.set('block', String(st.block))
   u.search = p.toString()
   u.hash = ''
   return u.toString()

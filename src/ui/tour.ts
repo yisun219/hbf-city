@@ -111,8 +111,8 @@ const STOPS: Stop[] = [
   {
     title: { en: 'Wear', zh: '磨损' },
     body: {
-      en: 'Flash wears out as it is erased. Nothing here levels wear, so some blocks are erased more often than the average. The Live panel projects when the most-erased block would reach 100,000 P/E cycles, at the rate measured since the cache settled; a real base die would then retire it and use a spare block in its place (OCP §4.1, §11.5). The more a block’s orange stands out from the background, the more it has been erased; weight blocks, never erased here, stay grey.',
-      zh: '闪存每擦除一次就磨损一点。这里没有做磨损均衡，有些 block 被擦除得比平均更频繁。实时指标面板按缓存进入稳态后的擦除速度，推算擦除最多的 block 何时达到 10 万次 P/E；到那时，真实的 base die 会用备用 block 顶替它（OCP §4.1、§11.5）。橙色越醒目，擦除越多；权重 block 在这里从不擦除，显示为灰色。',
+      en: 'Flash wears out as it is erased. Unless you pick a TAMER policy, nothing here levels wear, so some blocks are erased more often than the average; the wear distribution in the Live panel shows how unevenly. The Live panel projects when the most-erased block would reach 100,000 P/E cycles, at the rate measured since the cache settled; a real base die would then retire it and use a spare block in its place (OCP §4.1, §11.5). The more a block’s orange stands out from the background, the more it has been erased; weight blocks that were never erased stay grey.',
+      zh: '闪存每擦除一次就磨损一点。除非选 TAMER 的策略，这里不做磨损均衡，有些 block 被擦除得比平均更频繁；实时指标里的磨损分布能看出有多不均匀。实时指标面板按缓存进入稳态后的擦除速度，推算擦除最多的 block 何时达到 10 万次 P/E；到那时，真实的 base die 会用备用 block 顶替它（OCP §4.1、§11.5）。橙色越醒目，擦除越多；从没擦过的权重 block 显示为灰色。',
     },
     enter(api) {
       api.ensureTime(24 * 3600)

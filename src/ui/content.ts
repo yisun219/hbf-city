@@ -322,8 +322,8 @@ function build(l: Lang): Record<string, ComponentDoc> {
           '每个 plane 两头的字线台阶是 3D NAND 的通用结构，所引的示意图里没有画。',
         ),
         L(
-          'Data refresh (OCP §11.5) is not simulated, so weight blocks are never erased here.',
-          '没有仿真数据刷新（OCP §11.5），所以这里权重 block 从不擦除。',
+          'Data refresh (OCP §11.5) is not simulated, so weight blocks are never erased here; only TAMER’s rotation moves weights.',
+          '没有仿真数据刷新（OCP §11.5），所以这里权重 block 从不擦除；只有 TAMER 的轮换会搬动权重。',
         ),
         L(
           'OCP Table 3 counts 16 banks per channel; this city uses HBFlex’s 32 planes per die. One host channel per die follows OCP §4.3; OCP Fig. 4 shows a channel spanning four dies instead.',
@@ -645,8 +645,8 @@ export function trustNotes(): string[] {
         'block 颜色来自推理服务仿真，不是实测。请求是合成的，按公开的 Qwen-Bailian trace 算出的统计量生成。',
         '仿真在一层 die 的 32 个 plane 上同时使用同一个 block 号（block 号按 OCP §5.7，同一 die 用同一页号按 §11.2.2），所以它的 block 比 HBFlex 的单 plane block 粗，写放大也和 HBFlex 发表的数字不同。',
         '每次迭代的时间取两者中较大的：计算时间，以及最忙交织域的读、编程和遗留 GC 时间之和（它们共用 plane，所以相加）。专家路由按均匀分布假设。',
-        '这里没有做磨损均衡。OCP §11.4 建议开启 base die 或主机控制的磨损均衡；仿真特意不做，让磨损视图显示没有它时的样子。',
-        '没有仿真数据刷新（OCP §11.5：通常每 24–48 小时一次，读到产品规定的次数后也要刷新），所以这里权重 block 不会磨损。',
+        '只有选 TAMER 的策略才做磨损均衡。OCP §11.4 建议开启 base die 或主机控制的磨损均衡；其余策略特意不做，让磨损视图显示没有它时的样子。TAMER 按 plane 挑块，这里按交织域执行它的规则。',
+        '没有仿真数据刷新（OCP §11.5：通常每 24–48 小时一次，读到产品规定的次数后也要刷新），所以这里权重 block 不会磨损，除非 TAMER 的轮换把权重搬到别的 block 上。',
         '仿真不限制 base die SRAM 容量。每会话交织 16 层 die 时，暂存的 KV 可能超过整个封装的 240 MB；实时指标面板会把它标红，但仿真不会因此停顿。',
         'GPU 的电路和真实的倒装封装一样位于底部、朝向中介层；上面的体硅画成半透明，好让电路露出来，电路模块也画成朝上。',
       ]
@@ -657,8 +657,8 @@ export function trustNotes(): string[] {
         'Block colours come from a serving simulator, not a measurement. Requests are synthetic, drawn from statistics computed from the published Qwen-Bailian traces.',
         'The simulator allocates a block index on all 32 planes of a die together (block number as in OCP §5.7, one page number per die as in §11.2.2), so its blocks are coarser than HBFlex’s per-plane blocks and its write amplification differs from HBFlex’s published numbers.',
         'Iteration time is the larger of compute and the busiest interleave domain’s reads + programs + leftover GC (they share planes, so they add). Routing assumes uniform expert selection.',
-        'Nothing here levels wear. OCP §11.4 recommends enabling base-die or host-controlled wear leveling; the simulator leaves it out so the wear view shows wear without it.',
-        'Data refresh is not simulated (OCP §11.5: typically every 24–48 hours, and after a product-specific number of reads), so weight blocks never wear here.',
+        'Only the TAMER policies level wear. OCP §11.4 recommends enabling base-die or host-controlled wear leveling; the other policies leave it out so the wear view shows wear without it. TAMER chooses blocks per plane; here its rules run per interleave domain.',
+        'Data refresh is not simulated (OCP §11.5: typically every 24–48 hours, and after a product-specific number of reads), so weight blocks never wear here unless TAMER’s rotation moves the weights onto other blocks.',
         'Base-die SRAM capacity is not enforced. At 16 dies per session, staged KV can exceed the package’s 240 MB; the Live panel shows it in red, and the simulator does not stall for it.',
         'The GPU’s circuits sit at the bottom, facing the interposer, as on a real flip-chip package; the bulk silicon above them is drawn translucent so they show, and the circuit blocks are drawn facing up.',
       ]

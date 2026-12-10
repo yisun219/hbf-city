@@ -208,6 +208,15 @@ export const STRINGS: Record<string, [string, string]> = {
   'reclaim.immediate': ['At eviction', '淘汰时立即回收'],
   'reclaim.delayed': ['Once 95% written', '95% 的 block 写满后'],
   'victim.greedy': ['Fewest valid pages', '有效页最少的先回收'],
+  'victim.tamer': ['≤ half valid, fewest first', '不过半，有效页少的先'],
+  'victim.tamerWear': ['≤ half valid, least erased', '不过半，再比擦除次数'],
+  'spec.take': ['Free block', '取空块'],
+  'take.fifo': ['In queue order', '按空闲队列顺序'],
+  'take.wear': ['Least erased first', '擦除最少的先用'],
+  'spec.weights': ['Weights', '权重'],
+  'weights.fixed': ['Never moved', '从不移动'],
+  'weights.rotate': ['Rotate every 24 h', '每 24 小时轮换'],
+  'place.tail': ['Per session, tails shared', '会话独占，尾块共用'],
   'pg.hbflex': ['HBFlex and its ablation (Fig. 19)', 'HBFlex 及其消融（图 19）'],
   'pg.other': ['Other designs', '其他设计'],
   'pol.arrival.short': ['Baseline: arrival order', '基线：按到达顺序'],
@@ -234,6 +243,22 @@ export const STRINGS: Record<string, [string, string]> = {
   'pol.flashaccel.detail': [
     'Each session writes only into blocks of its own, so evicting it erases them without copying anything: FlashAccel places each request’s KV in separate blocks (§6.1), and Park et al. (IEEE CAL 2026) gather each user’s KV into erase-block-sized entries. A session’s turns share their KV here, so the session is the unit. The cost: a session’s last block stays open, its unwritten end unusable by anyone else, and is erased partly written.',
     '每个会话只写自己的 block，淘汰时直接擦除，不用搬任何页：FlashAccel 把每个请求的 KV 放在单独的 block 里（§6.1），Park 等人（IEEE CAL 2026）也按用户把 KV 攒成擦除块大小的条目。这里同一会话的多轮共用 KV，所以以会话为单位。代价是每个会话的最后一个 block 一直开着，没写的部分别人用不了，最后没写满就被擦掉。',
+  ],
+  'pg.tamer': ['TAMER and its ablation', 'TAMER 及其消融'],
+  'pol.tamer-pack.short': ['TAMER: packing + GC', 'TAMER：打包 + 回收'],
+  'pol.tamer-pack.detail': [
+    'TAMER’s first step (arXiv 2611.40457, §III-B). A session writes blocks of its own; once it has no request in flight it releases its partly written tail block, and the next request with no tail fills the oldest released one, so no free page is stranded. Eviction only marks pages invalid; a domain reclaims once 95% of its blocks are written, entirely invalid blocks first, and copies out a block only if none is left and it is at most half valid. The paper reports at most 1.01× with blocks per plane; a block here spans 32 planes of every die in the domain, so a shared tail mixes more sessions and more is copied.',
+    'TAMER 的第一步（arXiv 2611.40457，§III-B）。每个会话写自己的 block；没有请求在处理时，它把没写满的尾块让出来，下一个没有尾块的请求接着写最早让出的那个，所以不会有空页被卡住。淘汰时只把页标为无效；交织域 95% 的 block 写满后才回收，先收整块无效的，实在没有才搬一个有效页不过半的 block。论文用单 plane 的 block 报告写放大至多 1.01×；这里一个 block 横跨域内每层 die 的 32 个 plane，共用尾块里混进的会话更多，搬得也更多。',
+  ],
+  'pol.tamer-wear.short': ['TAMER: + wear-aware', 'TAMER：+ 按磨损取块'],
+  'pol.tamer-wear.detail': [
+    'Adds TAMER’s second step (§III-C): a write takes the least erased free block, reclaim takes the least erased of the entirely invalid blocks and stops once enough are free, which leaves the most erased ones resting; copy victims are ranked by valid pages in steps of 5% of a block, then by erase count. Watch the wear histogram narrow.',
+    '加上 TAMER 的第二步（§III-C）：写入时取擦除次数最少的空块；回收时先收擦除最少的整块无效 block，够用就停，擦除最多的留着休息；要搬页时按有效页（以 block 的 5% 为一档）再按擦除次数挑。可以看到磨损分布直方图变窄。',
+  ],
+  'pol.tamer.short': ['TAMER: full scheme', 'TAMER：完整方案'],
+  'pol.tamer.detail': [
+    'Adds TAMER’s third step (§III-D): every 24 hours each domain’s four least erased weight blocks swap places with its most erased resting blocks, if the target still ends up more erased than the source, so the blocks that hold weights share the wear. In the 3D view amber weight blocks appear among the KV blocks after the first day. The paper rotates at low load; the load here has no daily cycle. TAMER chooses blocks per plane; here its rules run per interleave domain.',
+    '加上 TAMER 的第三步（§III-D）：每 24 小时，每个交织域里擦除最少的四个权重 block 和擦除最多、正在休息的 block 对调（对调后目标仍比源擦得多才换），让存权重的 block 也分担磨损。第一天过后，3D 里可以看到琥珀色的权重 block 出现在 KV block 中间。论文在低负载时轮换；这里的负载没有昼夜起伏。TAMER 按 plane 挑块，这里按交织域执行同样的规则。',
   ],
 
   /* ---- metrics ---- */
@@ -308,7 +333,7 @@ export const STRINGS: Record<string, [string, string]> = {
   'legend.ucie': ['Links and PHYs', '链路与 PHY'],
   'legend.tsv': ['Signal TSV', '信号 TSV'],
   'legend.wearTitle': ['Erases per block (log scale)', '每块擦除次数（对数刻度）'],
-  'legend.wearNote': ['Weight blocks are not erased in this simulation (refresh is not modelled) and are shown grey.', '仿真不含数据刷新，权重 block 不会被擦除，显示为灰色。'],
+  'legend.wearNote': ['Weight blocks that were never erased are grey: refresh is not modelled, and only TAMER’s rotation moves weights.', '从没擦过的权重 block 显示为灰色：仿真不含数据刷新，只有 TAMER 的轮换会搬动权重。'],
   'mc.note': ['Simulated, not measured. Rates are per simulated second.', '仿真结果，不是实测。速率按仿真时间计。'],
 
   /* ---- inspector ---- */
@@ -468,6 +493,10 @@ export const STRINGS: Record<string, [string, string]> = {
     'Each bar is one block: its pages, then other sessions’ valid pages, invalid pages and unwritten pages. Under lifetime labels it shares blocks only with sessions that started in the same window.',
     '每根条是一个 block：依次是本会话的页、其他会话的有效页、无效页和未写的页。按寿命标签放置时，它只和同一窗口内开始的会话共用 block。',
   ],
+  'fol.note.tail': [
+    'Each bar is one block: its pages, then other sessions’ valid pages, invalid pages and unwritten pages. Under TAMER its full blocks are its own; only a tail block is shared, with sessions that were active at about the same time.',
+    '每根条是一个 block：依次是本会话的页、其他会话的有效页、无效页和未写的页。TAMER 下它写满的 block 都是自己的，只有尾块和差不多同时活跃的会话共用。',
+  ],
   'fol.note.session': [
     'Each bar is one block: its pages, then other sessions’ valid pages, invalid pages and unwritten pages. With blocks per session nobody else writes to them, so evicting it erases them without copying.',
     '每根条是一个 block：依次是本会话的页、其他会话的有效页、无效页和未写的页。会话独占时别人不会写进它的 block，淘汰时直接擦除，不用搬页。',
@@ -515,6 +544,54 @@ export const STRINGS: Record<string, [string, string]> = {
   'comp.hbmPhy.role': ['the GPU end of HBM stack {s}’s interface', 'HBM 堆叠 {s} 接口在 GPU 一侧的 PHY'],
   'comp.hbmMc.name': ['HBM controller {s}', 'HBM 控制器 {s}'],
   'comp.hbmMc.role': ['drives HBM stack {s}’s 16 channels', '驱动 HBM 堆叠 {s} 的 16 个通道'],
+
+  'rate.skipping': ['fast-forwarding to hour {h}', '快进到第 {h} 小时'],
+
+  /* ---- wear histogram ---- */
+  'sec.wearHist': ['Wear distribution', '磨损分布'],
+  'hist.aria': ['Number of blocks at each erase count', '各擦除次数上的 block 数'],
+  'hist.axis': ['0 … {max} erases', '0 … {max} 次擦除'],
+  'hist.title': ['Erase counts of every block that can wear: KV blocks, and weight blocks once rotation involves them. Click a bar to light up its blocks in 3D.', '所有会磨损的 block 的擦除次数：KV block，以及参与轮换后的权重 block。点一根柱子，在 3D 里点亮对应的 block。'],
+  'hist.bar1': ['{lo} erases: {n} block rows ({p}%). Click to show them in 3D.', '擦除 {lo} 次：{n} 个 block 行（{p}%）。点击在 3D 里显示。'],
+  'hist.barN': ['{lo}–{hi} erases: {n} block rows ({p}%). Click to show them in 3D.', '擦除 {lo}–{hi} 次：{n} 个 block 行（{p}%）。点击在 3D 里显示。'],
+  'hist.none': ['No block erased yet', '还没有 block 被擦除'],
+  'hist.line': ['most ÷ mean {r} · spread (CV) {cv}', '最多 ÷ 平均 {r} · 离散系数 {cv}'],
+  'hist.lineRot': ['most ÷ mean {r} · spread (CV) {cv} · {n} weight blocks rotated', '最多 ÷ 平均 {r} · 离散系数 {cv} · 已轮换 {n} 个权重 block'],
+
+  /* ---- block scope ---- */
+  'scope.pinHint': ['Click a block on this die, up close, to see it page by page.', '镜头拉近后点这层 die 上的一个 block，可以逐页查看。'],
+  'scope.title': ['Block {b} · stack {s}, die {d}', 'Block {b} · 堆叠 {s}，die {d}'],
+  'scope.close': ['Unpin this block', '取消固定这个 block'],
+  'scope.aria': ['Pages of block {b}, in write order', 'block {b} 的各页，按写入顺序'],
+  'scope.erases': ['erased {n} times', '已擦除 {n} 次'],
+  'scope.st.weights': ['Holds weights', '存放权重'],
+  'scope.st.free': ['Erased, free', '已擦除，空闲'],
+  'scope.st.closed': ['Written to the end', '已写满'],
+  'scope.st.session': ['Being written by session #{s}', '会话 #{s} 正在写'],
+  'scope.st.label': ['Open for lifetime label #{k} ({m}-minute window)', '开给寿命标签 #{k}（{m} 分钟窗口）'],
+  'scope.st.gc': ['Open for GC copies', '开给 GC 搬运'],
+  'scope.st.released': ['A released tail block, waiting for the next request', '让出的尾块，等下一个请求来写'],
+  'scope.st.log': ['The open block of the shared log', '共用日志正在写的 block'],
+  'scope.hint': ['Hover a page to see whose it is; click a valid page to follow its session.', '鼠标移到某一页上看它属于谁；点一个有效页，跟踪它的会话。'],
+  'scope.page.unwritten': ['Page {i}: not written yet', '第 {i} 页：还没写'],
+  'scope.page.invalid': ['Page {i}: invalid, its session was evicted', '第 {i} 页：无效，所属会话已被淘汰'],
+  'scope.page.valid': ['Page {i}: valid KV of session #{s} (click to follow)', '第 {i} 页：会话 #{s} 的有效 KV（点击跟踪）'],
+  'scope.page.followed': ['Page {i}: valid KV of the followed session #{s}', '第 {i} 页：正在跟踪的会话 #{s} 的有效 KV'],
+  'scope.page.unknown': ['Page {i}: written', '第 {i} 页：已写入'],
+  'scope.sum': ['{v} valid pages of {n} sessions · {i} invalid · {u} unwritten', '有效 {v} 页，属于 {n} 个会话 · 无效 {i} 页 · 未写 {u} 页'],
+  'scope.sum.counts': ['{v} valid · {i} invalid · {u} unwritten', '有效 {v} 页 · 无效 {i} 页 · 未写 {u} 页'],
+  'scope.sum.weights': ['All {n} pages hold weights', '{n} 页全部存放权重'],
+  'scope.lg.valid': ['valid (tone changes with the session)', '有效（换会话时深浅交替）'],
+  'scope.lg.followed': ['followed session', '跟踪的会话'],
+  'scope.lg.invalid': ['invalid', '无效'],
+  'scope.lg.unwritten': ['unwritten', '未写'],
+  'scope.note': [
+    'Pages run left to right, top to bottom, in the order they were programmed. One square is one page number on all {p} planes of this block row ({kb} KiB), which the simulator programs together.',
+    '页按编程顺序从左到右、从上到下排列。一格是这个 block 行所有 {p} 个 plane 上的同一个页号（共 {kb} KiB），仿真里它们一起编程。',
+  ],
+  'scope.note.weights': ['Weights are written once when the model loads and read on every token.', '权重在加载模型时写入一次，之后每个 token 都要读。'],
+  'scope.note.untracked': ['Page owners are recorded only for the run shown in 3D on a desktop screen; this run has counts only, drawn valid first.', '只有桌面屏幕上 3D 显示的那次运行会记录每页属于谁；这次运行只有计数，图里先画有效页。'],
+  'toast.sessionGone': ['That session is no longer in the cache', '这个会话已经不在缓存里了'],
 
   /* ---- tour ---- */
   'tour.prev': ['Back', '上一站'],

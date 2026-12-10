@@ -18,9 +18,11 @@
  *             TSVs, distributed NAND subarrays)
  *   DASH      Kim et al., arXiv 2608.14333 (UCIe-A x64 module width, base-die
  *             scheduler/controller/SRAM)
+ *   TAMER     arXiv 2611.40457 (host-side wear leveling: session packing and
+ *             GC, wear-aware block selection, weight-KV rotation)
  * ==========================================================================*/
 
-export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'HBFSUCKS' | 'DASH' | 'GH100' | 'BAILIAN' | 'JEDEC'
+export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'HBFSUCKS' | 'DASH' | 'GH100' | 'BAILIAN' | 'JEDEC' | 'TAMER'
 
 export interface SourceRef {
   key: SourceKey
@@ -41,6 +43,7 @@ export const SOURCES: Record<SourceKey, SourceRef> = {
   HBFSUCKS: { key: 'HBFSUCKS', label: '"HBF Sucks!", arXiv 2608.11668', url: 'https://arxiv.org/abs/2608.11668' },
   DASH: { key: 'DASH', label: 'DASH, arXiv 2608.14333', url: 'https://arxiv.org/abs/2608.14333' },
   GH100: { key: 'GH100', label: 'NVIDIA H100 Tensor Core GPU Architecture whitepaper (GH100)' },
+  TAMER: { key: 'TAMER', label: 'TAMER, arXiv 2611.40457', url: 'https://arxiv.org/abs/2611.40457' },
   JEDEC: { key: 'JEDEC', label: 'JEDEC JESD238, High Bandwidth Memory (HBM3) DRAM' },
   BAILIAN: {
     key: 'BAILIAN',

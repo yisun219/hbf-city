@@ -12,7 +12,8 @@ and a block tooltip, and published it at https://yisun219.github.io/hbf-city/
 `main`).
 
 This repository is public. Implement only published mechanisms (OCP spec,
-HBFlex, FlashAccel, ...). Unpublished research policies stay out of it.
+HBFlex, FlashAccel, DASH, TAMER as in arXiv 2611.40457, ...). Unpublished
+research policies stay out of it.
 
 ## Architecture
 

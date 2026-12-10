@@ -12,6 +12,7 @@ import { HBM_ROLES } from '../sim/sim'
 import type { FollowInfo, HbmRole, Sim } from '../sim/sim'
 import { TRACES } from '../sim/workload'
 import type { WorkloadId } from '../sim/workload'
+import { wearCss } from '../world/sim-view'
 import type { BlockView } from '../world/sim-view'
 import { card, el } from './dom'
 
@@ -57,6 +58,8 @@ export interface SimPanelActions {
   /** follow another session (the first, or the next) */
   follow(): void
   unfollow(): void
+  /** highlight the blocks whose erase count lies in [lo, hi], or stop */
+  selectWear(range: { lo: number; hi: number } | null): void
   /** fly to the followed session's die */
   locateFollow(): void
 }
@@ -67,6 +70,10 @@ export interface PanelExtra {
   /** the compared run is behind the shown one, catching up */
   cmpBehind: boolean
   follow: FollowInfo | null
+  /** erase-count range highlighted in 3D, if any */
+  wearSel: { lo: number; hi: number } | null
+  /** simulated time a fast-forward is heading for, or 0 */
+  skipTarget: number
 }
 
 export interface SimPanel {
@@ -355,7 +362,9 @@ export function createSimPanel(
       [t('spec.reclaim'), t(`reclaim.${sp.reclaim}`)],
     ]
     // with immediate reclaim there is no victim to choose: eviction names the blocks
-    if (sp.reclaim === 'delayed') rows.push([t('spec.victim'), t('victim.greedy')])
+    if (sp.reclaim === 'delayed') rows.push([t('spec.victim'), t(sp.place !== 'tail' ? 'victim.greedy' : sp.wearAware ? 'victim.tamerWear' : 'victim.tamer')])
+    rows.push([t('spec.take'), t(sp.wearAware ? 'take.wear' : 'take.fifo')])
+    rows.push([t('spec.weights'), t(sp.rotate ? 'weights.rotate' : 'weights.fixed')])
     policySpec.replaceChildren(...rows.flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
   }
   const loadNote = el('p', { class: 'note' })
@@ -734,6 +743,70 @@ export function createSimPanel(
     el('span', { class: 'legend__note' }, t('legend.wearNote')),
   )
 
+  /* ---- wear distribution ----------------------------------------------------------- */
+  const HIST_BINS = 24
+  const histSvg = svgEl('svg', { class: 'hist', viewBox: `0 0 ${SW} ${SH}`, preserveAspectRatio: 'none', role: 'img' })
+  const histAside = el('span', { class: 'sec__aside' })
+  const histLine = el('p', { class: 'cap__line', title: t('hist.title') })
+  const histCount = new Float64Array(HIST_BINS)
+  let lastHist = 0
+  /**
+   * Erase counts of the blocks that can wear: every KV block, and weight
+   * blocks once the policy rotates them (or once one has been erased).
+   */
+  function drawHist(sim: Sim, sel: { lo: number; hi: number } | null): void {
+    const st = sim.store
+    let max = 0
+    let n = 0
+    let sum = 0
+    let sq = 0
+    const counts = (sb: number) => st.state[sb] !== SbState.Weights || st.spec.rotate === true || st.erase[sb] > 0
+    for (let sb = 0; sb < st.superblocks; sb++) {
+      if (!counts(sb)) continue
+      const e = st.erase[sb]
+      if (e > max) max = e
+      n++
+      sum += e
+      sq += e * e
+    }
+    // one bar per erase count while they fit, wider bins after that
+    const width = Math.max(1, Math.ceil((max + 1) / HIST_BINS))
+    const bins = Math.max(1, Math.ceil((max + 1) / width))
+    histCount.fill(0)
+    for (let sb = 0; sb < st.superblocks; sb++) if (counts(sb)) histCount[Math.floor(st.erase[sb] / width)]++
+    let peak = 1
+    for (let i = 0; i < bins; i++) peak = Math.max(peak, histCount[i])
+    const bw = SW / bins
+    const bars: SVGElement[] = []
+    histSvg.setAttribute('aria-label', t('hist.aria'))
+    for (let i = 0; i < bins; i++) {
+      const lo = i * width
+      const hi = lo + width - 1
+      const h = histCount[i] > 0 ? Math.max(1, (histCount[i] / peak) * (SH - 1)) : 0
+      const on = sel !== null && sel.lo === lo && sel.hi === hi
+      // a full-height hit area, so short bars are easy to click
+      const hit = svgEl('rect', { x: (i * bw).toFixed(2), y: '0', width: bw.toFixed(2), height: String(SH), class: `hist__hit${on ? ' hist__hit--on' : ''}` })
+      const bar = svgEl('rect', { x: (i * bw + bw * 0.08).toFixed(2), y: (SH - h).toFixed(2), width: (bw * 0.84).toFixed(2), height: h.toFixed(2), class: 'hist__bar' })
+      bar.setAttribute('fill', wearCss((lo + hi) / 2, max))
+      const tip = svgEl('title')
+      tip.textContent = t(width === 1 ? 'hist.bar1' : 'hist.barN', { lo, hi, n: histCount[i].toLocaleString('en-US'), p: ((100 * histCount[i]) / Math.max(1, n)).toFixed(1) })
+      hit.append(tip)
+      hit.addEventListener('click', (e) => {
+        e.stopPropagation()
+        act.selectWear(on ? null : { lo, hi })
+      })
+      bars.push(bar, hit)
+    }
+    histSvg.replaceChildren(...bars)
+    const mean = n ? sum / n : 0
+    const cv = mean > 0 ? Math.sqrt(Math.max(0, sq / n - mean * mean)) / mean : 0
+    histAside.textContent = t('hist.axis', { max })
+    histLine.textContent =
+      max === 0
+        ? t('hist.none')
+        : t(st.stats.rotated > 0 ? 'hist.lineRot' : 'hist.line', { r: (max / mean).toFixed(2), cv: cv.toFixed(2), n: st.stats.rotated })
+  }
+
   const mc = card('metrics', t('mc.title'))
   const csvBtn = el('button', { type: 'button', class: 'btn btn--small', title: t('csv.title') }, t('csv'))
   csvBtn.addEventListener('click', (e) => {
@@ -754,6 +827,9 @@ export function createSimPanel(
     capHist,
     el('h4', { class: 'sec' }, t('sec.endurance')),
     grid(tl.waf, tl.turn, tl.wear, tl.life),
+    el('h4', { class: 'sec sec--split' }, el('span', {}, t('sec.wearHist')), histAside),
+    histSvg,
+    histLine,
     legendState,
     legendWear,
     el('p', { class: 'note' }, t('mc.note')),
@@ -767,10 +843,13 @@ export function createSimPanel(
   narrow?.addEventListener?.('change', place)
 
   let view: BlockView = 'state'
+  let histSel: { lo: number; hi: number } | null = null
+  let histSim: Sim | null = null
   let lastWear = 0
   let wearCache = { mean: 0, max: 0, lifeSeconds: Infinity, rate: 0 }
 
   function repaint(): void {
+    lastHist = 0
     for (const { dot, key } of dots) dot.style.background = cssHex(P[key])
     CAP_SERIES.forEach((c, k) => capAreas[k].setAttribute('fill', cssHex(P[c.color])))
     capValid.style.background = cssHex(P.kv)
@@ -825,7 +904,14 @@ export function createSimPanel(
       for (const s of speedBtns) s.b.classList.toggle('btn--on', s.v === speed)
       clockEl.textContent = clock(sim.now)
       const eff = sim.effectiveSpeed
-      rateEl.textContent = !playing ? t('rate.paused') : eff > 0 && eff < speed * 0.8 ? t('rate.cpu', { x: count(eff) }) : ''
+      rateEl.textContent =
+        extra.skipTarget > sim.now
+          ? t('rate.skipping', { h: (extra.skipTarget / 3600).toFixed(0) })
+          : !playing
+            ? t('rate.paused')
+            : eff > 0 && eff < speed * 0.8
+              ? t('rate.cpu', { x: count(eff) })
+              : ''
       const loadVars = { p: (load * 100).toFixed(0), r: (sim.trace.reqPerSec * load).toFixed(2), x: cur.loadScale.toFixed(2) }
       loadNote.textContent = Math.abs(cur.loadScale - 1) < 0.005 ? t('load.note', loadVars) : t('load.noteX', loadVars)
 
@@ -875,6 +961,12 @@ export function createSimPanel(
       if (now - lastWear > 400) {
         wearCache = sim.wear()
         lastWear = now
+      }
+      if (now - lastHist > 1000 || extra.wearSel !== histSel || sim !== histSim) {
+        lastHist = now
+        histSel = extra.wearSel
+        histSim = sim
+        drawHist(sim, extra.wearSel)
       }
       const waf = sim.waf()
       tl.waf.set(waf.toFixed(2), '×', t('sub.waf'), waf > 2 ? 'bad' : waf > 1.3 ? 'warn' : '')

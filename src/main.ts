@@ -11,6 +11,8 @@ import { clamp, damp } from './core/util'
 import { createCameraRig } from './engine/camera'
 import { createLabels } from './engine/labels'
 import { createPicker } from './engine/picker'
+import { createBlockScope } from './ui/block-scope'
+import type { BlockScope } from './ui/block-scope'
 import { createBlockTip } from './ui/block-tip'
 import { createRenderer } from './engine/renderer'
 import { MODELS } from './sim/models'
@@ -54,9 +56,11 @@ import { createSky } from './world/sky'
  * URL parameters (for review and screenshots):
  *   lang=en|zh   theme=day|night   view=home|overview|stack   stack=0..5
  *   open=0..1    die=0..15   scale=1..12   labels=0|1   select=<id>  focus=<id>
+ *   block=0..511 pins that block of the selected die (with die= or select=)
  *   model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick
  *   workload=toC|toB|coding|thinking
- *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel   width=1|4|16
+ *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel|tamer-pack|tamer-wear|tamer
+ *   width=1|4|16
  *   compare=<a second policy, run on the same requests>
  *   load=<x suggested>   speed=<sim s per s>
  *   play=0|1   skip=<hours simulated before the first frame>   blocks=state|wear
@@ -231,9 +235,23 @@ async function boot(): Promise<void> {
   /** the compared run: the same requests (same seed and load) under another policy; drawn only as numbers */
   let simB: Sim | null = compare ? makeSim(scenario, compare) : null
 
-  function makeSim(s: Scenario, policy: PolicyId = s.policy): Sim {
+  /**
+   * The shown run records every page's owner for the page-by-page block view
+   * (tens of megabytes); a compared run and phones go without.
+   */
+  function makeSim(s: Scenario, policy: PolicyId = s.policy, shown = policy === s.policy): Sim {
     load = Math.min(1.5, suggestedLoad(s.model, s.workload, s.width, DEFAULT_SIM.maxBatch, s.memory) * s.loadScale)
-    return createSim({ model: s.model, workload: s.workload, policy, width: s.width, load, seed: 7, memory: s.memory, hbmRole: s.hbmRole })
+    return createSim({
+      model: s.model,
+      workload: s.workload,
+      policy,
+      width: s.width,
+      load,
+      seed: 7,
+      memory: s.memory,
+      hbmRole: s.hbmRole,
+      trackPages: shown && window.innerWidth > 900,
+    })
   }
 
   themed((mode, palette) => {
@@ -242,7 +260,9 @@ async function boot(): Promise<void> {
   })
 
   const skipHours = params.has('skip') ? clamp(Number(params.get('skip')) || 0, 0, 72) : 0
-  if (skipHours > 0) {
+  // A link's simulated time is replayed after the page is up, in slices, so
+  // the page never freezes; screenshot mode replays it before the first frame.
+  if (skipHours > 0 && settleMode) {
     await progress(88, t('boot.skip', { h: skipHours }))
     sim.run(skipHours * 3600)
     simB?.run(skipHours * 3600)
@@ -260,12 +280,16 @@ async function boot(): Promise<void> {
     bus,
     onHoverHit: (hit, x, y) => {
       const b = hit && hit.distance < 600 ? stacks.blockAt(hit) : null
-      if (!b) return blockTip.hide()
+      if (!b) {
+        hoverSb = -1
+        return blockTip.hide()
+      }
       const store = sim.store
       const w = store.width
       const perStack = HBF.diesPerStack / w
       // the die's interleave domain, as in domainDies(): dies k, k + 16/w, ...
       const sb = (b.stack * perStack + (b.die % perStack)) * BLOCKS + b.block
+      hoverSb = sb
       const st = store.state[sb]
       blockTip.show(x, y, {
         ...b,
@@ -420,7 +444,20 @@ async function boot(): Promise<void> {
     }
   }
 
+  /** The interleave domain of a core die, in the shown simulation. */
+  function domainOfDie(stack: number, die: number): number {
+    const perStack = HBF.diesPerStack / sim.store.width
+    return stack * perStack + (die % perStack)
+  }
+
   function select(id: string | null): void {
+    // clicking a block on a core die pins it for the page-by-page view; the
+    // pin stays while dies of its domain are selected
+    const picked = id ? registry.get(id) : undefined
+    const dom = picked?.doc === 'coreDie' && picked.stack !== undefined && picked.die !== undefined ? domainOfDie(picked.stack, picked.die) : -1
+    if (dom >= 0 && hoverSb >= 0 && Math.floor(hoverSb / BLOCKS) === dom) pinnedSb = hoverSb
+    else if (dom < 0 || Math.floor(pinnedSb / BLOCKS) !== dom) pinnedSb = -1
+    applyHighlight()
     selected = id
     picker.setSelected(id)
     labels.setHighlight(id)
@@ -518,7 +555,7 @@ async function boot(): Promise<void> {
     }
     const heading =
       def.die !== undefined ? (w > 1 ? t('occ.pages.dieN', { n: w - 1 }) : t('occ.pages.die')) : t('occ.pages.stack')
-    return el('section', { class: 'occ' },
+    const sec = el('section', { class: 'occ' },
       el('h3', {}, heading),
       bar,
       list,
@@ -530,6 +567,14 @@ async function boot(): Promise<void> {
         policy: t(`pol.${scenario.policy}.short`),
       })),
     )
+    if (def.die !== undefined) {
+      // the pinned block of this die's domain, page by page; or how to pin one
+      if (pinnedSb >= 0 && doms.includes(Math.floor(pinnedSb / BLOCKS))) {
+        scope.update(sim, pinnedSb, follow?.id ?? -1)
+        sec.append(scope.root)
+      } else sec.append(el('p', { class: 'occ__note occ__hint' }, t('scope.pinHint')))
+    }
+    return sec
   }
 
   /* ---- actions shared by the UI and the tour -------------------------------------- */
@@ -569,6 +614,8 @@ async function boot(): Promise<void> {
     sim = makeSim(s)
     if (compare === s.policy) compare = null
     simB = compare ? makeSim(s, compare) : null
+    pinnedSb = -1
+    wearSel = null
     clearFollow()
     activity.reset()
     simView.repaintAll(sim.store)
@@ -600,6 +647,8 @@ async function boot(): Promise<void> {
     const p = scenario.policy
     scenario = { ...scenario, policy: compare }
     compare = p
+    pinnedSb = -1
+    wearSel = null
     clearFollow()
     activity.reset()
     activity.resync(sim)
@@ -613,18 +662,69 @@ async function boot(): Promise<void> {
   let follow: FollowInfo | null = null
   /** the followed session's pages per superblock, for the block tip */
   const followMine = new Map<number, number>()
+  /** block under the cursor, block pinned for the page view, and erase-count range picked in the histogram */
+  let hoverSb = -1
+  let pinnedSb = -1
+  let wearSel: { lo: number; hi: number } | null = null
+  const wearList: number[] = []
+  /**
+   * What the 3D view highlights: a followed session's blocks, else the blocks
+   * in the picked erase-count range (both dim the rest), else the pinned block
+   * alone, without dimming.
+   */
+  function applyHighlight(): void {
+    const st = sim.store
+    if (follow && follow.blocks.length) simView.setHighlight(st, follow.blocks.map((b) => b.sb), true)
+    else if (wearSel) {
+      wearList.length = 0
+      for (let sb = 0; sb < st.superblocks; sb++) {
+        const e = st.erase[sb]
+        if (e < wearSel.lo || e > wearSel.hi) continue
+        // as in the histogram: weight blocks count once rotation involves them
+        if (st.state[sb] === SbState.Weights && !st.spec.rotate && e === 0) continue
+        wearList.push(sb)
+      }
+      simView.setHighlight(st, wearList, true)
+    } else if (pinnedSb >= 0) simView.setHighlight(st, [pinnedSb], false)
+    else simView.setHighlight(st, null)
+  }
   function refreshFollow(): void {
     follow = sim.followInfo()
     followMine.clear()
     if (follow) for (const b of follow.blocks) followMine.set(b.sb, b.mine)
-    simView.setHighlight(sim.store, follow && follow.blocks.length ? follow.blocks.map((b) => b.sb) : null)
+    applyHighlight()
   }
   function clearFollow(): void {
     sim.unfollow()
     simB?.unfollow()
     follow = null
     followMine.clear()
-    simView.setHighlight(sim.store, null)
+    applyHighlight()
+  }
+  /** Pin a block of a core die, as clicking it does. */
+  function pinBlock(stack: number, die: number, block: number): void {
+    hoverSb = domainOfDie(stack, die) * BLOCKS + block
+    select(`stack.${stack}.die.${die}`)
+    hoverSb = -1
+  }
+  function followSession(id: number): void {
+    if (sim.follow(id) === null) {
+      bus.emit('toast', { text: t('toast.sessionGone'), kind: 'warn' })
+      return
+    }
+    wearSel = null
+    refreshFollow()
+  }
+  function selectWear(range: { lo: number; hi: number } | null): void {
+    wearSel = range
+    if (range) {
+      // one highlight at a time
+      sim.unfollow()
+      follow = null
+      followMine.clear()
+      if (simView.mode !== 'wear') setView('wear')
+    }
+    applyHighlight()
   }
   function locateFollow(): void {
     if (!follow) return
@@ -636,6 +736,7 @@ async function boot(): Promise<void> {
       bus.emit('toast', { text: t('toast.noSession'), kind: 'warn' })
       return
     }
+    wearSel = null
     refreshFollow()
     if (simView.mode !== 'state') setView('state')
     locateFollow()
@@ -652,6 +753,7 @@ async function boot(): Promise<void> {
       speed,
       now: sim.now,
       selected,
+      block: pinnedSb >= 0 ? pinnedSb % BLOCKS : null,
     })
     try {
       await navigator.clipboard.writeText(url)
@@ -697,11 +799,19 @@ async function boot(): Promise<void> {
     }
     if (target <= sim.now) return
     const s = (skipping = sim)
+    simView.flashErases = false
     skipTarget = target
     skipFrom = s.now
     skipToast = toast
     const slice = () => {
-      if (s !== sim) return
+      if (s !== sim) {
+        // the scenario changed under it; a newer fast-forward keeps its own settings
+        if (skipping === s) {
+          skipping = null
+          simView.flashErases = true
+        }
+        return
+      }
       const t0 = performance.now()
       while (s.now < skipTarget && performance.now() - t0 < 30) {
         s.run(Math.min(600, skipTarget - s.now))
@@ -716,6 +826,7 @@ async function boot(): Promise<void> {
         return
       }
       skipping = null
+      simView.flashErases = true
       simView.repaintAll(s.store)
       if (skipToast) bus.emit('toast', { text: t('toast.skipped', { h: Math.round((s.now - skipFrom) / 3600) }), ms: 1800 })
     }
@@ -733,6 +844,7 @@ async function boot(): Promise<void> {
 
   /* ---- UI, rebuilt on a language change -------------------------------------------- */
   let hud!: Hud
+  let scope!: BlockScope
   let inspector!: Inspector
   let panel!: SimPanel
   let tour!: Tour
@@ -778,6 +890,15 @@ async function boot(): Promise<void> {
       follow: startFollow,
       unfollow: clearFollow,
       locateFollow,
+      selectWear,
+    })
+    scope = createBlockScope({
+      follow: followSession,
+      close: () => {
+        pinnedSb = -1
+        applyHighlight()
+        inspector.refreshExtra()
+      },
     })
     panel.setView(simView.mode)
     panel.sync(compare)
@@ -890,6 +1011,12 @@ async function boot(): Promise<void> {
   }
   const pSelect = params.get('select')
   if (pSelect && registry.get(pSelect)) select(pSelect)
+  // block=<0..511> pins that block of the selected die for the page-by-page view
+  const pBlock = params.has('block') ? Number(params.get('block')) : NaN
+  const selDef = selected ? registry.get(selected) : undefined
+  if (Number.isInteger(pBlock) && pBlock >= 0 && pBlock < BLOCKS && selDef?.stack !== undefined && selDef.die !== undefined) {
+    pinBlock(selDef.stack, selDef.die, pBlock)
+  }
   if (settleMode) {
     for (let s = 0; s < N; s++) {
       state.explode[s] = state.explodeTarget[s]
@@ -920,9 +1047,14 @@ async function boot(): Promise<void> {
     get simB() {
       return simB
     },
+    pinBlock,
+    get pinned() {
+      return pinnedSb
+    },
   }
 
   await progress(100, t('boot.ready'))
+  if (skipHours > 0 && !settleMode) skipTo(skipHours * 3600, true)
   if (settleMode) document.getElementById('boot')?.remove()
   else {
     document.getElementById('boot')?.classList.add('boot--done')
@@ -960,7 +1092,8 @@ async function boot(): Promise<void> {
       refreshFollow()
       const hb = sim.hbm()
       hbmStack.setFill(hb.used, hb.budget)
-      panel.update(sim, playing, speed, load, simView.wearRange, { cmp: simB, cmpBehind: simB !== null && simB.now < sim.now - cmpTolerance(), follow })
+      if (pinnedSb >= 0) scope.update(sim, pinnedSb, follow?.id ?? -1)
+      panel.update(sim, playing, speed, load, simView.wearRange, { cmp: simB, cmpBehind: simB !== null && simB.now < sim.now - cmpTolerance(), follow, wearSel, skipTarget: skipping === sim ? skipTarget : 0 })
       // the selected die's statistics and the block under a resting cursor are live too
       if (now - lastLive > 1000) {
         lastLive = now

@@ -4,7 +4,7 @@ import { MODELS, activeBytesPerToken, weightBytesTouched } from './models'
 import type { ModelId, ModelProfile } from './models'
 import { createHistory } from './history'
 import type { History, Sample } from './history'
-import { LABEL_WINDOW, createStore } from './store'
+import { LABEL_WINDOW, PAGES_PER_SB, ROTATE_PERIOD_S, createStore } from './store'
 import type { InterleaveWidth, PolicyId, SbState, Store } from './store'
 import { TRACES, makeRng, nextArrival, planSession, sampleQuantiles } from './workload'
 import type { SessionPlan, TraceStats, WorkloadId } from './workload'
@@ -66,6 +66,8 @@ export interface SimOptions {
   memory: MemoryId
   /** what the HBM holds, in a hybrid package */
   hbmRole: HbmRole
+  /** record the owner of every page, for the page-by-page view of a block (about 80 MB) */
+  trackPages: boolean
 }
 
 export const DEFAULT_SIM: SimOptions = {
@@ -79,6 +81,7 @@ export const DEFAULT_SIM: SimOptions = {
   prefillChunk: 2048,
   memory: 'hbf',
   hbmRole: 'decode',
+  trackPages: false,
 }
 
 /**
@@ -169,7 +172,6 @@ export const DIE_READ_BPS = (HBF.planesPerDie * HBF.pageBytes) / (HBF.readUs * 1
 /** Bytes per second one die programs at 75 µs per page. */
 export const DIE_PROGRAM_BPS = (HBF.planesPerDie * HBF.pageBytes) / (HBF.programUs * 1e-6)
 const ERASE_S = HBF.eraseUs * 1e-6
-const BLOCKS_PER_DOMAIN = HBF.blocksPerPlane
 const LAUNCH_S = 0.0005
 /**
  * Valid KV above this share of capacity triggers eviction down to the second.
@@ -368,7 +370,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   const model = MODELS[o.model]
   const trace = TRACES[o.workload]
   const mem = MEMORY[o.memory]
-  const store = createStore(o.policy, model.weightBytes, o.width, mem.hbfStacks)
+  const store = createStore(o.policy, model.weightBytes, o.width, mem.hbfStacks, o.trackPages)
   const hbmBps = mem.hbmStacks * HBM.stackBps
   const role: HbmRole = mem.hbmStacks > 0 ? o.hbmRole : 'scratch'
   const hbmBudget = role === 'scratch' ? 0 : mem.hbmStacks * HBM.stackBytes * HBM.kvShare
@@ -404,9 +406,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   function topMean(): number {
     topBuf.fill(0)
     const er = store.erase
-    const weightRows = store.weightRows
+    // every block counts: after a rotation the most erased ones may hold weights
     for (let sb = 0; sb < store.superblocks; sb++) {
-      if (sb % BLOCKS_PER_DOMAIN < weightRows) continue
       const e = er[sb]
       if (e <= topBuf[WEAR_TOP - 1]) continue
       // insert into the descending top list
@@ -421,6 +422,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     for (let i = 0; i < WEAR_TOP; i++) sum += topBuf[i]
     return sum / WEAR_TOP
   }
+
+  let nextRotate = ROTATE_PERIOD_S
 
   /* ---- HBM (hybrid package) ---------------------------------------------- */
   let hbmUsed = 0
@@ -786,6 +789,8 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       ttftSum += Math.max(0, r.firstAt - r.arrival)
       const s = r.s
       s.running--
+      // with no request in flight, its tail block is free for others (TAMER)
+      if (s.running === 0) store.release(s.id)
       s.ctx = r.ctx
       lru.delete(s.id)
       lru.set(s.id, s)
@@ -803,11 +808,20 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     spillOver()
     evict()
     store.reclaim(now)
+    if (store.spec.rotate && now >= nextRotate) {
+      // TAMER rotates every 24 hours "at low load"; the load here has no daily cycle, so only the period is kept
+      store.rotate(now)
+      nextRotate += ROTATE_PERIOD_S
+    }
     for (let d = 0; d < domains; d++) {
       const gcBytes = store.domGc[d] * stripe
       // KV moved from HBM is programmed after the iteration's own work
-      backlog[d] += gcBytes / domReadBps + (gcBytes + spillDom[d]) / domProgramBps + store.domErase[d] * ERASE_S
-      domWrite[d] += spillDom[d]
+      // rotated weight blocks are read and programmed again, a block row each
+      const rotBytes = store.domRotate[d] * PAGES_PER_SB * stripe
+      backlog[d] += (gcBytes + rotBytes) / domReadBps + (gcBytes + spillDom[d] + rotBytes) / domProgramBps + store.domErase[d] * ERASE_S
+      domWrite[d] += spillDom[d] + rotBytes
+      domRead[d] += rotBytes
+      store.domRotate[d] = 0
       spillDom[d] = 0
       // GC reads and programs occupy the dies too, so they show in their activity
       domRead[d] += gcBytes
