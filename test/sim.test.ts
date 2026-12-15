@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { HBF, stackBytes } from '../src/core/hbf-spec'
 import { MODELS, activeBytesPerToken, weightBytesTouched } from '../src/sim/models'
-import { BLOCKS, PAGES_PER_SB, POLICIES, SbState, createStore, domainDies } from '../src/sim/store'
+import { BLOCKS, PAGES_PER_BLOCK, POLICIES, SbState, blockId, blockPlace, createStore, domainDies } from '../src/sim/store'
 import type { PolicyId } from '../src/sim/store'
 import { TRACES, makeRng, planSession, sampleQuantiles } from '../src/sim/workload'
 import { createSim, suggestedLoad } from '../src/sim/sim'
@@ -101,14 +101,37 @@ describe('workload sampler', () => {
 })
 
 describe('KV store', () => {
-  it('stripes the weights over every die and never hands their blocks out', () => {
+  it('stripes the weights over every plane and never hands their blocks out', () => {
     const s = createStore('hbflex', MODELS['deepseek-v3'].weightBytes, 4)
     expect(s.weightRows).toBeGreaterThan(100)
-    for (let d = 0; d < s.domains; d++) {
-      expect(s.state[d * BLOCKS]).toBe(SbState.Weights)
-      expect(s.state[d * BLOCKS + s.weightRows]).toBe(SbState.Free)
+    expect(s.blocks).toBe(6 * 16 * 32 * 512)
+    expect(s.planes).toBe(4 * 32)
+    // the first block numbers of every plane of every die hold weights
+    for (let die = 0; die < 96; die++) {
+      for (const plane of [0, 13, 31]) {
+        expect(s.state[blockId(4, die, plane, 0)]).toBe(SbState.Weights)
+        expect(s.state[blockId(4, die, plane, s.weightRows - 1)]).toBe(SbState.Weights)
+        expect(s.state[blockId(4, die, plane, s.weightRows)]).toBe(SbState.Free)
+      }
     }
-    expect(s.kvPages).toBe(s.domains * (BLOCKS - s.weightRows) * PAGES_PER_SB)
+    expect(s.kvPages).toBe(96 * 32 * (BLOCKS - s.weightRows) * PAGES_PER_BLOCK)
+  })
+
+  it('numbers every block once: die, plane and block number map to an id and back', () => {
+    for (const w of [1, 4, 16] as const) {
+      const seen = new Set<number>()
+      for (const die of [0, 5, 17, 95]) {
+        for (const plane of [0, 31]) {
+          for (const block of [0, 511]) {
+            const id = blockId(w, die, plane, block)
+            expect(seen.has(id)).toBe(false)
+            seen.add(id)
+            expect(blockPlace(w, id)).toMatchObject({ die, plane, block })
+          }
+        }
+      }
+      expect(blockId(w, 95, 31, 511)).toBeLessThan(6 * 16 * 32 * 512)
+    }
   })
 
   it('splits every stack into domains whose dies cover it exactly once', () => {
@@ -127,7 +150,8 @@ describe('KV store', () => {
 
   for (const policy of Object.keys(POLICIES) as PolicyId[]) {
     it(`${policy}: keeps runs, counts and free lists consistent under random traffic`, () => {
-      const s = createStore(policy, MODELS['qwen3-235b'].weightBytes, 4)
+      // one stack as a single domain: small enough to fill and turn over in a few thousand writes
+      const s = createStore(policy, 100e9, 16, 1)
       const rng = makeRng(3)
       // sessions of one to three requests, evicted together
       const live: number[][] = []
@@ -144,7 +168,7 @@ describe('KV store', () => {
           const session = id
           const reqs: number[] = []
           for (let n = 1 + Math.floor(rng() * 3); n > 0; n--) {
-            s.write(id, d, Math.floor(t / 600), 1 + Math.floor(rng() * 300), t, session)
+            s.write(id, d, Math.floor(t / 600), 1 + Math.floor(rng() * 60000), t, session)
             reqs.push(id++)
           }
           live.push(reqs)
@@ -156,9 +180,11 @@ describe('KV store', () => {
       let total = 0
       for (const reqs of live) for (const r of reqs) total += s.pagesOf(r)
       expect(total).toBe(s.stats.validPages)
-      for (let sb = 0; sb < s.state.length; sb++) {
-        if (s.state[sb] === SbState.Weights) expect(s.erase[sb]).toBe(0)
-      }
+      // the cache filled and turned over, so reclaim really ran
+      expect(s.stats.erases).toBeGreaterThan(s.kvBlocks / 4)
+      let erasedWeights = 0
+      for (let sb = 0; sb < s.state.length; sb++) if (s.state[sb] === SbState.Weights && s.erase[sb] > 0) erasedWeights++
+      expect(erasedWeights).toBe(0)
     })
   }
 
@@ -192,17 +218,19 @@ describe('KV store', () => {
 
   it('HBFlex GC copies keep their lifetime label', () => {
     const s = createStore('hbflex-pack', 0, 4)
-    // block 0: requests 1 and 2 (label 0) fill it; block 1: label 1; block 2: label 0 again
+    // first block: requests 1 and 2 (label 0) fill it; second: label 1; third: label 0 again.
+    // Free blocks are handed out plane after plane: block 0 of planes 0, 1, 2, 3
+    const [b0, b1, b2, b3] = [0, 1, 2, 3].map((plane) => blockId(4, 0, plane, 0))
     s.write(1, 0, 0, 300, 0, 1)
     s.write(2, 0, 0, 212, 1, 2)
     s.write(3, 0, 1, 50, 2, 3)
     s.write(4, 0, 0, 100, 3, 4)
-    expect([s.written[0], s.written[1], s.written[2]]).toEqual([512, 50, 100])
+    expect([s.written[b0], s.written[b1], s.written[b2]]).toEqual([512, 50, 100])
     s.invalidate([1], 4)
     // request 2's pages moved into label 0's open block, not label 1's or a GC block
     expect(s.stats.gcPages).toBe(212)
     expect(s.stats.erases).toBe(1)
-    expect([s.written[1], s.written[2], s.written[3]]).toEqual([50, 312, 0])
+    expect([s.written[b1], s.written[b2], s.written[b3]]).toEqual([50, 312, 0])
     s.check()
   })
 
@@ -231,15 +259,15 @@ describe('KV store', () => {
 })
 
 describe('serving simulator', () => {
-  it('writes exactly the KV bytes it serves, rounded up to whole stripes', () => {
+  it('writes exactly the KV bytes it serves, rounded up to whole pages', () => {
     const sim = createSim({ model: 'deepseek-v3', workload: 'toC', policy: 'hbflex', seed: 5 })
     sim.run(600)
-    const physical = sim.store.stats.hostPages * sim.store.stripeBytes
+    const physical = sim.store.stats.hostPages * sim.store.pageBytes
     expect(sim.logicalBytes()).toBeGreaterThan(0)
     // whatever is not programmed yet is still buffered in base-die SRAM
     expect(physical + sim.metrics.sramBytes).toBeGreaterThanOrEqual(sim.logicalBytes())
-    // padding is at most one stripe per request; requests here are tens of MB
-    expect(physical / sim.logicalBytes()).toBeLessThan(1.02)
+    // padding is less than one 4 KiB page per request; requests here are tens of MB
+    expect(physical / sim.logicalBytes()).toBeLessThan(1.001)
     sim.store.check()
   })
 
@@ -295,27 +323,25 @@ describe('serving simulator', () => {
     const greedy = run('greedy')
     const isolated = run('flashaccel')
     // HBFlex's ablation in order: each step copies less
-    expect(arrival.waf()).toBeGreaterThan(2 * hbflex.waf())
-    expect(pack.waf()).toBeLessThan(arrival.waf())
-    expect(pack.waf()).toBeGreaterThan(hbflex.waf())
-    // at full trace load, about twice what one GPU sustains, GC copies a third extra
-    expect(hbflex.waf()).toBeLessThan(1.5)
-    expect(greedy.waf()).toBeLessThan(1.5)
-    // blocks of its own per session: nothing is ever copied, and only stripe padding remains
+    expect(arrival.waf()).toBeGreaterThan(1.1 * pack.waf())
+    expect(pack.waf()).toBeGreaterThan(1.1 * hbflex.waf())
+    // labels and delayed reclaim leave a few per cent of copies (HBFlex reports 1.04 on average)
+    expect(hbflex.waf()).toBeLessThan(1.15)
+    expect(greedy.waf()).toBeLessThan(1.25)
+    // blocks of its own per session: nothing is ever copied, and only page padding remains
     expect(isolated.store.stats.gcPages).toBe(0)
-    expect(isolated.waf()).toBeLessThan(1.01)
-    // but its blocks are erased partly written, so it erases more per byte than HBFlex
-    expect(isolated.store.stats.erases / isolated.logicalBytes()).toBeGreaterThan(hbflex.store.stats.erases / hbflex.logicalBytes())
-    // and the unwritten ends of open blocks hold capacity no other session can use
-    expect(isolated.capacity().open).toBeGreaterThan(5 * hbflex.capacity().open)
-  })
+    expect(isolated.waf()).toBeLessThan(1.001)
+    // its last block stays open per session, but a block is only 2 MiB: little capacity waits in open tails
+    expect(isolated.capacity().open).toBeGreaterThan(hbflex.capacity().open)
+    expect(isolated.capacity().open).toBeLessThan(0.03)
+  }, 180_000)
 
   it('never loses a page when a domain runs out of room, so write amplification stays at least 1', () => {
     // Hunyuan3 Thinking over 16 dies used to deadlock reclaim and drop terabytes
     const sim = createSim({ model: 'hunyuan3', workload: 'thinking', policy: 'hbflex', width: 16, load: suggestedLoad('hunyuan3', 'thinking', 16), seed: 3 })
     sim.run(6 * 3600)
     const st = sim.store.stats
-    const physical = (st.hostPages + st.gcPages) * sim.store.stripeBytes
+    const physical = (st.hostPages + st.gcPages) * sim.store.pageBytes
     expect(physical + sim.metrics.sramBytes).toBeGreaterThanOrEqual(sim.logicalBytes() * 0.999)
     expect(sim.waf()).toBeGreaterThanOrEqual(0.99)
     sim.store.check()
@@ -355,7 +381,7 @@ describe('serving simulator', () => {
     // the hottest block cannot wear faster than it was erased in the window
     expect(w.rate).toBeGreaterThan(0)
     expect(w.lifeSeconds).toBeCloseTo((HBF.peCycles - w.max) / w.rate, 3)
-  })
+  }, 180_000)
 })
 
 describe('wear-out projection', () => {

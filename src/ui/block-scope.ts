@@ -2,22 +2,20 @@ import { HBF } from '../core/hbf-spec'
 import { t } from '../core/i18n'
 import { cssHex, P } from '../core/theme'
 import type { Sim } from '../sim/sim'
-import { LABEL_WINDOW, SbState, domainDies } from '../sim/store'
+import { LABEL_WINDOW, SbState, blockPlace } from '../sim/store'
 import { el } from './dom'
 
 /* ============================================================================
- * BLOCK SCOPE — one block row, page by page.
+ * BLOCK SCOPE — one NAND block, page by page.
  *
- * Clicking a block on a core die pins it. Its 512 pages are drawn in write
- * order, 32 to a row: valid pages in the valid-KV colour (two tones that
- * alternate from one session to the next, so runs of one session show), the
- * followed session's pages in the follow colour, invalid pages pink and
- * unwritten pages grey. A page here is one page number on every plane of the
- * block row, which the simulator programs together. Hovering a page names
- * its session; clicking a valid page follows that session.
+ * Clicking a block on a core die pins it. Its 512 pages of 4 KiB are drawn
+ * in write order, 32 to a row: valid pages in the valid-KV colour (two tones
+ * that alternate from one session to the next, so runs of one session show),
+ * the followed session's pages in the follow colour, invalid pages pink and
+ * unwritten pages grey. Hovering a page names its session; clicking a valid
+ * page follows that session.
  *
- * The page owners come from the store's page map (SimOptions.trackPages).
- * Without it only the counts are shown.
+ * The page owners come from the store's valid extents of the block.
  * ==========================================================================*/
 
 export interface BlockScopeActions {
@@ -27,7 +25,7 @@ export interface BlockScopeActions {
 
 export interface BlockScope {
   root: HTMLElement
-  /** redraw for superblock `sb` of the shown simulation; `followed` is the followed session or -1 */
+  /** redraw for block `sb` of the shown simulation; `followed` is the followed session or -1 */
   update(sim: Sim, sb: number, followed: number): void
 }
 
@@ -55,7 +53,8 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
   const note = el('p', { class: 'occ__note' })
   const root = el('section', { class: 'scope' }, el('header', { class: 'scope__head' }, title, close), stateLine, canvas, hover, legend, summary, note)
 
-  let owners: Int32Array | null = null
+  /** owner session of every page of the pinned block, -1 if none */
+  const owners = new Int32Array(HBF.pagesPerBlock)
   let written = 0
   let followedNow = -1
   let hoverPage = -1
@@ -75,7 +74,6 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
   function describe(i: number): string {
     if (i < 0) return t('scope.hint')
     if (i >= written) return t('scope.page.unwritten', { i })
-    if (!owners) return t('scope.page.unknown', { i })
     const o = owners[i]
     if (o < 0) return t('scope.page.invalid', { i })
     return o === followedNow ? t('scope.page.followed', { i, s: o }) : t('scope.page.valid', { i, s: o })
@@ -86,7 +84,7 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
     if (i === hoverPage) return
     hoverPage = i
     hover.textContent = describe(i)
-    canvas.style.cursor = owners && i >= 0 && i < written && owners[i] >= 0 ? 'pointer' : 'default'
+    canvas.style.cursor = i >= 0 && i < written && owners[i] >= 0 ? 'pointer' : 'default'
   })
   canvas.addEventListener('mouseleave', () => {
     hoverPage = -1
@@ -94,7 +92,7 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
   })
   canvas.addEventListener('click', (e) => {
     const i = pageAt(e)
-    if (owners && i >= 0 && i < written && owners[i] >= 0) act.follow(owners[i])
+    if (i >= 0 && i < written && owners[i] >= 0) act.follow(owners[i])
   })
 
   /** a lighter tone of a colour, for alternating sessions */
@@ -111,16 +109,16 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
     update(sim, sb, followed) {
       const st = sim.store
       const w = st.width
-      const domain = Math.floor(sb / HBF.blocksPerPlane)
-      const block = sb % HBF.blocksPerPlane
-      const dies = domainDies(w, domain)
-      const stack = Math.floor(dies[0] / HBF.diesPerStack)
+      const at = blockPlace(w, sb)
+      const block = at.block
       const state = st.state[sb] as SbState
-      written = state === SbState.Weights ? HBF.pagesPerBlock : st.written[sb]
-      owners = st.pageOwners(sb)
+      const isWeights = state === SbState.Weights
+      written = isWeights ? HBF.pagesPerBlock : st.written[sb]
+      owners.fill(-1)
+      if (!isWeights) st.blockRuns(sb, (start, pages, session) => owners.fill(session, start, start + pages))
       followedNow = followed
 
-      title.textContent = t('scope.title', { b: block, s: stack, d: dies.map((x) => x % HBF.diesPerStack).join(', ') })
+      title.textContent = t('scope.title', { b: block, s: Math.floor(at.die / HBF.diesPerStack), d: at.die % HBF.diesPerStack, p: at.plane })
       const info = st.openInfo(sb)
       const erases = t('scope.erases', { n: st.erase[sb] })
       stateLine.textContent =
@@ -147,19 +145,23 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
       let sessions = 0
       let mine = 0
       const seen = new Set<number>()
-      if (owners) {
+      // a cheap fingerprint of the page map, so a different layout with the same counts still redraws
+      let print = 0
+      if (isWeights) valid = written
+      else {
         for (let i = 0; i < written; i++) {
           const o = owners[i]
           if (o < 0) continue
           valid++
+          print = (Math.imul(print, 31) + o + i) | 0
           if (o === followed) mine++
           if (!seen.has(o)) {
             seen.add(o)
             sessions++
           }
         }
-      } else valid = state === SbState.Weights ? written : st.valid[sb]
-      const key = `${sb}.${state}.${written}.${valid}.${sessions}.${mine}.${followed}.${cssHex(P.kv)}.${owners ? 1 : 0}`
+      }
+      const key = `${sb}.${state}.${written}.${valid}.${sessions}.${mine}.${followed}.${cssHex(P.kv)}.${print}`
       if (key !== lastKey) {
         lastKey = key
         g.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -176,7 +178,6 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
           let c: string
           if (state === SbState.Weights) c = cW
           else if (i >= written) c = cFree
-          else if (!owners) c = i < st.valid[sb] ? cA : cInv
           else {
             const o = owners[i]
             if (o < 0) c = cInv
@@ -200,9 +201,7 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
       summary.textContent =
         state === SbState.Weights
           ? t('scope.sum.weights', { n: HBF.pagesPerBlock })
-          : owners
-            ? t('scope.sum', { v: valid, n: sessions, i: invalid, u: unwritten })
-            : t('scope.sum.counts', { v: valid, i: invalid, u: unwritten })
+          : t('scope.sum', { v: valid, n: sessions, i: invalid, u: unwritten })
       legend.replaceChildren(
         ...(
           [
@@ -217,11 +216,7 @@ export function createBlockScope(act: BlockScopeActions): BlockScope {
           return [el('span', { class: 'scope__lg' }, dot, t(label))]
         }),
       )
-      note.textContent = owners
-        ? t('scope.note', { p: HBF.planesPerDie * w, kb: (st.stripeBytes / 1024).toFixed(0) })
-        : state === SbState.Weights
-          ? t('scope.note.weights')
-          : t('scope.note.untracked')
+      note.textContent = isWeights ? t('scope.note.weights') : t('scope.note')
     },
   }
 }

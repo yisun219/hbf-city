@@ -4,7 +4,7 @@ import { MODELS, activeBytesPerToken, weightBytesTouched } from './models'
 import type { ModelId, ModelProfile } from './models'
 import { createHistory } from './history'
 import type { History, Sample } from './history'
-import { LABEL_WINDOW, PAGES_PER_SB, ROTATE_PERIOD_S, STATIC_WL_PERIOD_S, createStore } from './store'
+import { LABEL_WINDOW, PAGES_PER_BLOCK, ROTATE_PERIOD_S, STATIC_WL_PERIOD_S, createStore } from './store'
 import type { InterleaveWidth, PolicyId, SbState, Store } from './store'
 import { TRACES, makeRng, nextArrival, planSession, sampleQuantiles } from './workload'
 import type { SessionPlan, TraceStats, WorkloadId } from './workload'
@@ -23,10 +23,10 @@ import type { SessionPlan, TraceStats, WorkloadId } from './workload'
  *              same planes, so they add.
  * The slowest domain sets the pace.
  *
- * KV bytes collect in base-die SRAM per request and are programmed one
- * stripe (one page on each plane of the domain's dies) at a time; a finished
- * request flushes its last partial stripe padded. A stripe the store cannot
- * place yet stays in SRAM and is retried; nothing is dropped.
+ * KV bytes collect in base-die SRAM per request and are programmed
+ * FLUSH_PAGES pages (512 KiB) at a time; a finished request flushes what is
+ * left, its last page padded. Pages the store cannot place yet stay in SRAM
+ * and are retried; nothing is dropped.
  *
  * At high speed the loop advances K identical iterations per step, so time
  * resolution coarsens but every byte written and erased is still counted.
@@ -39,11 +39,11 @@ import type { SessionPlan, TraceStats, WorkloadId } from './workload'
  *              (Son et al.'s HBF configuration; FlashAccel's CLI)
  *   decode     DASH §V-A: prefill KV goes straight to HBF; decode KV collects
  *              in HBM, and once HBM holds its KV budget the oldest decode KV
- *              is spilled to HBF a whole stripe at a time (§VI-F)
+ *              is spilled to HBF in whole pages (§VI-F)
  *   writeback  Park et al.'s buffered write-back: each session's new KV, from
  *              prefill and decode, collects in HBM and is written to HBF one
  *              erase block at a time; over budget, the oldest buffers spill
- *              their whole stripes early (that rule is this simulator's)
+ *              their whole pages early (that rule is this simulator's)
  * KV in HBM is read from HBM, in parallel with the flash; an iteration also
  * waits for the HBM traffic. Evicting a session frees its HBM KV unwritten.
  * ==========================================================================*/
@@ -89,8 +89,6 @@ export interface SimOptions {
   memory: MemoryId
   /** what the HBM holds, in a hybrid package */
   hbmRole: HbmRole
-  /** record the owner of every page, for the page-by-page view of a block (about 80 MB) */
-  trackPages: boolean
   /** which idle session is evicted first */
   evict: EvictPolicy
 }
@@ -106,7 +104,6 @@ export const DEFAULT_SIM: SimOptions = {
   prefillChunk: 2048,
   memory: 'hbf',
   hbmRole: 'decode',
-  trackPages: false,
   evict: 'lru',
 }
 
@@ -198,6 +195,13 @@ export const DIE_READ_BPS = (HBF.planesPerDie * HBF.pageBytes) / (HBF.readUs * 1
 /** Bytes per second one die programs at 75 µs per page. */
 export const DIE_PROGRAM_BPS = (HBF.planesPerDie * HBF.pageBytes) / (HBF.programUs * 1e-6)
 const ERASE_S = HBF.eraseUs * 1e-6
+/**
+ * Pages of a request's KV the base die programs at a time: 512 KiB, four
+ * multi-plane programs of 32 pages. Large enough that a block holds a few
+ * extents rather than one per token, small enough that a full batch stages
+ * about half of the 240 MB of SRAM. This simulator's choice.
+ */
+export const FLUSH_PAGES = 128
 const LAUNCH_S = 0.0005
 /**
  * Valid KV above this share of capacity triggers eviction down to the second.
@@ -228,7 +232,7 @@ const WEAR_SAMPLE_S = 300
  * blocks: a single maximum grows by one or two erases in a few hours, too
  * coarse to project from.
  */
-const WEAR_TOP = 16
+const WEAR_TOP = 512
 
 interface Session {
   id: number
@@ -321,7 +325,7 @@ export interface WearStats {
 /** One block holding pages of a followed session. */
 export interface FollowBlock {
   sb: number
-  /** the session's stripe-pages in it */
+  /** the session's pages in it */
   mine: number
   valid: number
   written: number
@@ -347,7 +351,7 @@ export interface FollowInfo {
   /** when the next turn arrives (idle or evicted with turns left), else NaN */
   nextAt: number
   ctxTokens: number
-  /** stripe-pages programmed in flash */
+  /** pages programmed in flash */
   kvPages: number
   /** KV still in base-die SRAM */
   sramBytes: number
@@ -403,12 +407,13 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   const model = MODELS[o.model]
   const trace = TRACES[o.workload]
   const mem = MEMORY[o.memory]
-  const store = createStore(o.policy, model.weightBytes, o.width, mem.hbfStacks, o.trackPages)
+  const store = createStore(o.policy, model.weightBytes, o.width, mem.hbfStacks)
   const hbmBps = mem.hbmStacks * HBM.stackBps
   const role: HbmRole = mem.hbmStacks > 0 ? o.hbmRole : 'scratch'
   const hbmBudget = role === 'scratch' ? 0 : mem.hbmStacks * HBM.stackBytes * HBM.kvShare
   const domains = store.domains
-  const stripe = store.stripeBytes
+  /** bytes of one NAND page */
+  const stripe = store.pageBytes
   const domReadBps = o.width * DIE_READ_BPS
   const domProgramBps = o.width * DIE_PROGRAM_BPS
   const rng = makeRng(o.seed)
@@ -434,25 +439,16 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   let wearStart = NaN
   let wearStartTop = 0
   let wearChecked = -Infinity
-  const topBuf = new Float64Array(WEAR_TOP)
-  /** mean erase count of the WEAR_TOP most-erased KV superblocks */
+  /** mean erase count of the WEAR_TOP most-erased blocks; after a rotation they may hold weights */
   function topMean(): number {
-    topBuf.fill(0)
-    const er = store.erase
-    // every block counts: after a rotation the most erased ones may hold weights
-    for (let sb = 0; sb < store.superblocks; sb++) {
-      const e = er[sb]
-      if (e <= topBuf[WEAR_TOP - 1]) continue
-      // insert into the descending top list
-      let i = WEAR_TOP - 1
-      while (i > 0 && topBuf[i - 1] < e) {
-        topBuf[i] = topBuf[i - 1]
-        i--
-      }
-      topBuf[i] = e
-    }
+    const h = store.eraseCounts
+    let left = WEAR_TOP
     let sum = 0
-    for (let i = 0; i < WEAR_TOP; i++) sum += topBuf[i]
+    for (let e = h.length - 1; e >= 0 && left > 0; e--) {
+      const n = Math.min(left, h[e] ?? 0)
+      sum += n * e
+      left -= n
+    }
     return sum / WEAR_TOP
   }
 
@@ -463,12 +459,12 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   let hbmUsed = 0
   /** sessions holding KV in HBM, oldest first (a Set keeps insertion order) */
   const hbmQueue = new Set<Session>()
-  /** HBM-to-HBF stripes written per domain since the last drain, for the program backlog */
+  /** HBM-to-HBF bytes written per domain since the last drain, for the program backlog */
   const spillDom = new Float64Array(store.domains)
   let spilledBytes = 0
-  const blockBytesSb = store.pagesPerSuperblock * stripe
+  const blockBytesSb = store.pagesPerBlock * stripe
 
-  /** Write up to `pages` whole stripes of a session's HBM KV to HBF; returns the stripes written. */
+  /** Write up to `pages` whole pages of a session's HBM KV to HBF; returns the pages written. */
   function spill(s: Session, pages: number): number {
     if (pages <= 0 || s.reqs.length === 0) return 0
     // its pages are filed under the latest request, so evicting the session invalidates them
@@ -495,20 +491,20 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     if (!hbmQueue.has(s)) hbmQueue.add(s)
     if (role === 'writeback') {
       while (s.hbm >= blockBytesSb) {
-        if (spill(s, store.pagesPerSuperblock) < store.pagesPerSuperblock) break
+        if (spill(s, store.pagesPerBlock) < store.pagesPerBlock) break
       }
     }
   }
 
-  /** Over its KV budget, HBM spills the oldest sessions' whole stripes to HBF. */
+  /** Over its KV budget, HBM spills the oldest sessions' whole pages to HBF, FLUSH_PAGES at a time. */
   function spillOver(): void {
     if (hbmUsed <= hbmBudget) return
     for (const s of hbmQueue) {
       if (hbmUsed <= hbmBudget) break
       const pages = Math.floor(s.hbm / stripe)
       if (pages === 0) continue
-      // whole stripes, but no more than the overflow needs
-      const need = Math.ceil((hbmUsed - hbmBudget) / stripe)
+      // whole pages, a program unit at a time, but no more than the overflow needs
+      const need = Math.ceil((hbmUsed - hbmBudget) / stripe / FLUSH_PAGES) * FLUSH_PAGES
       if (spill(s, Math.min(pages, need)) === 0) break
     }
   }
@@ -709,11 +705,13 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
   /* ---- KV programming --------------------------------------------------------------- */
   function flush(r: Request, final: boolean): void {
     let pages = Math.floor(r.pend / stripe)
-    if (final && r.pend - pages * stripe > 0) pages++
+    // whole program units while the request runs; at its end everything, the last page padded
+    if (!final) pages -= pages % FLUSH_PAGES
+    else if (r.pend - pages * stripe > 0) pages++
     if (pages <= 0) return
     const left = store.write(r.id, r.s.domain, r.s.label, pages, now, r.s.id)
     const done = pages - left
-    // a padded final stripe empties the buffer; refused stripes stay staged
+    // a padded final page empties the buffer; refused pages stay staged
     if (left === 0) r.pend = final ? 0 : r.pend - pages * stripe
     else r.pend -= done * stripe
     writeDom[r.s.domain] += done * stripe
@@ -928,9 +926,10 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     for (let d = 0; d < domains; d++) {
       const gcBytes = store.domGc[d] * stripe
       // KV moved from HBM is programmed after the iteration's own work
-      // rotated weight blocks are read and programmed again, a block row each
-      const rotBytes = store.domRotate[d] * PAGES_PER_SB * stripe
-      backlog[d] += (gcBytes + rotBytes) / domReadBps + (gcBytes + spillDom[d] + rotBytes) / domProgramBps + store.domErase[d] * ERASE_S
+      // rotated weight blocks are read and programmed again, a block each
+      const rotBytes = store.domRotate[d] * PAGES_PER_BLOCK * stripe
+      // a block erase occupies one plane; the domain's planes erase side by side
+      backlog[d] += (gcBytes + rotBytes) / domReadBps + (gcBytes + spillDom[d] + rotBytes) / domProgramBps + (store.domErase[d] * ERASE_S) / store.planes
       domWrite[d] += spillDom[d] + rotBytes
       domRead[d] += rotBytes
       store.domRotate[d] = 0
@@ -982,7 +981,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
 
   function capacity(): { valid: number; reclaimable: number; open: number; free: number } {
     let freePages = 0
-    for (let d = 0; d < domains; d++) freePages += store.freeCount(d) * store.pagesPerSuperblock
+    for (let d = 0; d < domains; d++) freePages += store.freeCount(d) * store.pagesPerBlock
     const valid = store.stats.validPages / store.kvPages
     const open = store.openTailPages() / store.kvPages
     const free = freePages / store.kvPages
@@ -1008,14 +1007,14 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
       readBps: metrics.readBps,
       kvWriteBps: metrics.kvWriteBps,
       gcBps: metrics.gcBps,
-      eraseRowsPerSec: metrics.erasesPerSec * o.width,
+      eraseBlocksPerSec: metrics.erasesPerSec,
       validShare: c.valid,
       reclaimableShare: c.reclaimable,
       openShare: c.open,
       freeShare: c.free,
       waf: waf(),
       turnovers: (store.stats.hostPages + store.stats.gcPages) / store.kvPages,
-      wearMean: store.stats.erases / Math.max(1, store.kvSuperblocks),
+      wearMean: store.stats.erases / Math.max(1, store.kvBlocks),
       wearMax: store.stats.maxErase,
       hbmKvBytes: hbmUsed,
       spillBps: metrics.spillBps,
@@ -1165,7 +1164,7 @@ export function createSim(opts: Partial<SimOptions> = {}): Sim {
     },
     capacity,
     wear() {
-      const mean = store.stats.erases / Math.max(1, store.kvSuperblocks)
+      const mean = store.stats.erases / Math.max(1, store.kvBlocks)
       const max = store.stats.maxErase
       // The first block to wear out is the most-erased one: project from how
       // fast the most-erased blocks have been erased since the cache settled.

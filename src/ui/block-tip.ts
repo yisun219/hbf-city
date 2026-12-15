@@ -6,10 +6,8 @@ import { el } from './dom'
  * BLOCK TIP — what one NAND block under the cursor holds.
  *
  * Shown while the pointer is over the block array of a core die and the
- * camera is close enough for blocks to matter. The simulator manages a block
- * index on all 32 planes of a die (or of every die in an interleave domain)
- * as one superblock, so the state, the page counts and the erase count are
- * the superblock's, and the same for every plane of it.
+ * camera is close enough for blocks to matter. The simulator tracks every
+ * block on its own: one block number on one plane, 512 pages of 4 KiB.
  * ==========================================================================*/
 
 export interface BlockInfo {
@@ -23,7 +21,7 @@ export interface BlockInfo {
   /** of those, pages still holding live KV */
   valid: number
   erases: number
-  /** dies that share the superblock: the interleave width */
+  /** the interleave width: dies a session's KV is spread over */
   width: number
   /** pages of the followed session in it, if a session is followed and has any */
   mine?: number
@@ -62,7 +60,7 @@ export function createBlockTip(root: HTMLElement): BlockTip {
         wear.textContent = b.state === 'weights' ? t('tip.never') : t('tip.erases', { n: b.erases, k: HBF.peCycles / 1000 })
         mine.hidden = b.mine === undefined
         mine.textContent = b.mine === undefined ? '' : t('tip.mine', { m: b.mine, v: b.valid })
-        unit.textContent = b.width === 1 ? t('tip.unit1', { b: b.block }) : t('tip.unitN', { b: b.block, w: b.width })
+        unit.textContent = t('tip.unit1')
       }
       node.hidden = false
       // beside the cursor, flipped to stay on screen

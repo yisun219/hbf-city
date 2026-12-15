@@ -183,8 +183,9 @@ export const gpuHeight = (verticalScale: number): number => umToY(HBF.heightUm, 
  * u runs along the stack's long axis from the GPU-facing edge (0) to the far
  * edge (1); v runs north (0) to south (1). The layout follows the published
  * diagrams — a centre strip of signal TSVs, power TSVs along both long edges,
- * and planes in two rows either side of the strip (FlashAccel Fig. 6c,
- * "HBF Sucks" Fig. 2). Real HBF die floor plans are not public.
+ * and planes in two rows either side of the strip (FlashAccel Fig. 6c for
+ * the strip and the planes; the power TSV rows are an assumption). Real HBF
+ * die floor plans are not public.
  * -------------------------------------------------------------------------*/
 
 export const DIE_PLAN = {

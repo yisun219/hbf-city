@@ -8,7 +8,7 @@
  * K2, Llama 3.1 405B and Llama 4 Maverick to their published sizes and
  * Hunyuan3 to its rebuilt 295 B total, 20.1 B active. The models are the ones
  * the HBF papers evaluate: DeepSeek-V3 and Qwen3-235B (HBFlex, FlashAccel),
- * Kimi K2 (DASH, "HBF Sucks"), Llama 3.1 405B (H3, FlashAccel, Son et al.),
+ * Kimi K2 (DASH), Llama 3.1 405B (H3, FlashAccel, Son et al.),
  * Llama 4 Maverick (DASH, Son et al., the endurance study).
  * ==========================================================================*/
 

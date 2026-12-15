@@ -12,7 +12,7 @@ import { DIE_PROGRAM_BPS, DIE_READ_BPS } from '../sim/sim'
  *   program  bytes programmed per second / its program bandwidth, shown on a
  *            square-root scale: programs use a few percent of a die, and on a
  *            linear scale they would never show
- *   erase    superblock erases per second, softly saturated
+ *   erase    block erases per second, softly saturated
  * Each is 0..1. They feed the die shader (texture, one texel per die), the
  * UCIe lanes and the TSV columns. Rates use simulated time, so a die at 60 %
  * read utilisation looks the same at any playback speed.
@@ -76,16 +76,14 @@ export function createActivity(): Activity {
         }
         // erases: compare per-domain cumulative counts
         for (let d = 0; d < store.domains; d++) {
-          let e = 0
-          const base = d * HBF.blocksPerPlane
-          for (let b = 0; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
+          const e = store.domEraseTotal[d]
           const dies = table[d]
           for (let j = 0; j < dies.length; j++) {
             const die = dies[j]
             const delta = e - lastErase[die]
             lastErase[die] = e
-            // one erase per simulated minute on a die reads as a faint flash
-            const rate = Math.min(1, Math.sqrt((delta / simDt) * 60) * 0.15)
+            // a block row's worth of erases (one block on each of the domain's planes) per simulated minute reads as a faint flash
+            const rate = Math.min(1, Math.sqrt((delta / store.planes / simDt) * 60) * 0.15)
             erase[die] = Math.max(rate, erase[die] * Math.exp(-wallDt * 3))
           }
         }
@@ -120,12 +118,7 @@ export function createActivity(): Activity {
       sim.domWrite.fill(0)
       const store = sim.store
       const table = domainDieTable(store.width)
-      for (let d = 0; d < store.domains; d++) {
-        let e = 0
-        const base = d * HBF.blocksPerPlane
-        for (let b = 0; b < HBF.blocksPerPlane; b++) e += store.erase[base + b]
-        for (const die of table[d]) lastErase[die] = e
-      }
+      for (let d = 0; d < store.domains; d++) for (const die of table[d]) lastErase[die] = store.domEraseTotal[d]
     },
     reset() {
       read.fill(0)

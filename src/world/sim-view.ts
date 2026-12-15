@@ -1,17 +1,17 @@
 import { HBF } from '../core/hbf-spec'
 import type { Palette } from '../core/theme'
 import type { ThemeMode } from '../core/types'
-import { PAGES_PER_SB, SbState, domainDieTable } from '../sim/store'
+import { BLOCKS, PAGES_PER_BLOCK, SbState, domainDieTable } from '../sim/store'
 import type { Store } from '../sim/store'
 import type { OccupancyAtlas } from './occupancy'
 
 /* ============================================================================
  * SIM VIEW — paints the block atlas from the simulator's store.
  *
- * A store superblock is one block index on every plane of a domain's dies,
- * so painting it writes width x 32 texels. Only superblocks the store marked
- * dirty are repainted, except in the wear view, where every colour depends on
- * the current maximum and the whole atlas is repainted a few times a second.
+ * A store block is one block number on one plane, and the atlas has a texel
+ * for each. Only blocks the store marked dirty are repainted, except in the
+ * wear view, where every colour depends on the current maximum and the whole
+ * atlas is repainted about once a second.
  *
  *   state view  weights amber · open block light blue · closed blocks from
  *               blue (all pages valid) to pink (all invalid) · free grey
@@ -19,8 +19,9 @@ import type { OccupancyAtlas } from './occupancy'
  *               the most-erased block; weight blocks that were never erased
  *               are neutral grey and sit outside the ramp
  *
- * An erase flashes the erased block row bright for a moment, so a storm of
- * reclamation is visible exactly where it happens.
+ * An erase flashes the erased block bright for a moment, so a storm of
+ * reclamation is visible exactly where it happens; when more blocks are
+ * erased in one frame than could be told apart, they are repainted plainly.
  *
  * While a session is followed, its blocks are painted in the follow colour
  * and every other block is dimmed toward the free colour, in either view.
@@ -37,7 +38,7 @@ export interface SimView {
   repaintAll(store: Store): void
   setPalette(mode: ThemeMode, p: Palette): void
   /**
-   * Superblocks to paint in the follow colour (a followed session's blocks, a
+   * Blocks to paint in the follow colour (a followed session's blocks, a
    * wear range, a pinned block), or null; repaints what changed. With `dim`
    * every other block fades toward the free colour.
    */
@@ -89,7 +90,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
   let free = rgb(0)
   let wearWeights = rgb(0)
   let followC = rgb(0)
-  /** 1 for a highlighted superblock; empty when nothing is followed */
+  /** 1 for a highlighted block; empty when nothing is followed */
   let hl = new Uint8Array(0)
   let hlList: number[] = []
   let hlOn = false
@@ -101,14 +102,16 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
   const tmp = [0, 0, 0]
   /** erase counts as last painted, to notice erases */
   let seen = new Uint32Array(0)
-  /** superblocks flashing, and when each flash ends (ms) */
+  /** blocks flashing, and when each flash ends (ms) */
   const flashing = new Map<number, number>()
   const FLASH_MS = 650
+  /** more erases than this in one update are not flashed one by one */
+  const FLASH_MAX = 1500
+  /** wear-view colour and glow per erase count, rebuilt with the range */
+  let wearLut = new Uint8Array(0)
   let flashRgb = rgb(0)
 
   function paint(store: Store, sb: number, flash = false): void {
-    const domain = Math.floor(sb / HBF.blocksPerPlane)
-    const block = sb % HBF.blocksPerPlane
     const st = store.state[sb]
     let r: number
     let g: number
@@ -121,13 +124,11 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       glow = 1
     } else if (view.mode === 'wear' && (st !== SbState.Weights || store.erase[sb] > 0)) {
       // a weight block that rotation moved onto a worn block shows that block's wear
-      // log scale: a few hot blocks would otherwise squash everything else to blue
-      const t = Math.log1p(store.erase[sb]) / Math.log1p(Math.max(1, wearRange.max))
-      ramp(t, tmp)
-      r = tmp[0]
-      g = tmp[1]
-      b = tmp[2]
-      glow = 0.1 + 0.25 * t
+      const o = Math.min(store.erase[sb], wearLut.length / 4 - 1) * 4
+      r = wearLut[o]
+      g = wearLut[o + 1]
+      b = wearLut[o + 2]
+      glow = wearLut[o + 3] / 255
     } else if (st === SbState.Weights) {
       const c = view.mode === 'wear' ? wearWeights : weights
       r = c[0]
@@ -152,7 +153,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       g = invalid[1] + (kv[1] - invalid[1]) * v
       b = invalid[2] + (kv[2] - invalid[2]) * v
       // a closed block that was never filled shows as partly free
-      const filled = store.written[sb] / PAGES_PER_SB
+      const filled = store.written[sb] / PAGES_PER_BLOCK
       r = free[0] + (r - free[0]) * (0.35 + 0.65 * filled)
       g = free[1] + (g - free[1]) * (0.35 + 0.65 * filled)
       b = free[2] + (b - free[2]) * (0.35 + 0.65 * filled)
@@ -172,28 +173,44 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       }
     }
     const a = night ? Math.round(glow * 255) : 0
-    const dies = domainDieTable(store.width)[domain]
-    for (let j = 0; j < dies.length; j++) atlas.paintRow(dies[j], block, r, g, b, a)
+    // domain, then plane within the domain (its dies in order, 32 planes each), then block number
+    const per = store.blocksPerDomain
+    const domain = Math.floor(sb / per)
+    const local = sb - domain * per
+    const p = Math.floor(local / BLOCKS)
+    atlas.paintBlock(domainDieTable(store.width)[domain][Math.floor(p / HBF.planesPerDie)], p % HBF.planesPerDie, local % BLOCKS, r, g, b, a)
   }
 
   function syncSeen(store: Store): void {
-    if (seen.length !== store.superblocks) seen = new Uint32Array(store.superblocks)
+    if (seen.length !== store.blocks) seen = new Uint32Array(store.blocks)
     seen.set(store.erase)
     flashing.clear()
   }
 
   function refreshWearRange(store: Store): void {
-    let min = Infinity
+    const h = store.eraseCounts
+    // a weight block counts once rotation has put it on an erased block
+    const idle = store.weightsNeverErased
+    let min = -1
     let max = 0
-    for (let sb = 0; sb < store.superblocks; sb++) {
-      const e = store.erase[sb]
-      // a weight block counts once rotation has put it on an erased block
-      if (store.state[sb] === SbState.Weights && e === 0) continue
-      if (e < min) min = e
-      if (e > max) max = e
+    for (let e = 0; e < h.length; e++) {
+      const n = (h[e] ?? 0) - (e === 0 ? idle : 0)
+      if (n <= 0) continue
+      if (min < 0) min = e
+      max = e
     }
-    wearRange.min = Number.isFinite(min) ? min : 0
+    wearRange.min = Math.max(0, min)
     wearRange.max = max
+    // log scale: a few hot blocks would otherwise squash everything else to one end
+    if (wearLut.length !== (max + 1) * 4) wearLut = new Uint8Array((max + 1) * 4)
+    for (let e = 0; e <= max; e++) {
+      const t = Math.log1p(e) / Math.log1p(Math.max(1, max))
+      ramp(t, tmp)
+      wearLut[e * 4] = tmp[0]
+      wearLut[e * 4 + 1] = tmp[1]
+      wearLut[e * 4 + 2] = tmp[2]
+      wearLut[e * 4 + 3] = Math.round((0.1 + 0.25 * t) * 255)
+    }
   }
 
   const view: SimView = {
@@ -201,21 +218,23 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
     flashErases: true,
     wearRange,
     update(store, nowMs) {
-      if (seen.length !== store.superblocks) syncSeen(store)
-      if (view.mode === 'wear' && nowMs - lastWear > 500) {
+      if (seen.length !== store.blocks) syncSeen(store)
+      if (view.mode === 'wear' && nowMs - lastWear > 1000) {
         lastWear = nowMs
         refreshWearRange(store)
-        for (let sb = 0; sb < store.superblocks; sb++) paint(store, sb)
+        for (let sb = 0; sb < store.blocks; sb++) paint(store, sb)
         seen.set(store.erase)
         store.clearDirty()
         atlas.touch()
       } else if (store.dirtyCount > 0) {
         const n = store.dirtyCount
+        // a frame that covers minutes of simulated time erases thousands of blocks: no flashes then
+        const flashes = view.mode === 'state' && view.flashErases && n <= FLASH_MAX && flashing.size <= FLASH_MAX
         for (let i = 0; i < n; i++) {
           const sb = store.dirty[i]
           const erased = store.erase[sb] !== seen[sb]
           seen[sb] = store.erase[sb]
-          if (erased && view.mode === 'state' && view.flashErases) {
+          if (erased && flashes) {
             flashing.set(sb, nowMs + FLASH_MS)
             paint(store, sb, true)
           } else if (!flashing.has(sb)) paint(store, sb)
@@ -235,7 +254,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
       atlas.flush(nowMs)
     },
     setHighlight(store, sbs, dim = true) {
-      if (hl.length !== store.superblocks) hl = new Uint8Array(store.superblocks)
+      if (hl.length !== store.blocks) hl = new Uint8Array(store.blocks)
       const was = hlOn
       const wasDim = hlDim
       hlOn = sbs !== null
@@ -275,7 +294,7 @@ export function createSimView(atlas: OccupancyAtlas): SimView {
     repaintAll(store) {
       refreshWearRange(store)
       syncSeen(store)
-      for (let sb = 0; sb < store.superblocks; sb++) paint(store, sb)
+      for (let sb = 0; sb < store.blocks; sb++) paint(store, sb)
       store.clearDirty()
       atlas.touch()
       lastWear = -Infinity

@@ -20,7 +20,7 @@ import type { ModelId } from './sim/models'
 import { SERIES, SERIES_UNITS } from './sim/history'
 import { DEFAULT_SIM, EVICT_POLICIES, HBM_ROLES, createSim, suggestedLoad } from './sim/sim'
 import type { EvictPolicy, FollowInfo, HbmRole, Sim } from './sim/sim'
-import { BLOCKS, POLICIES, SbState, WIDTHS, domainDies } from './sim/store'
+import { BLOCKS, POLICIES, SbState, WIDTHS, blockId, blockPlace, domainDies } from './sim/store'
 import type { InterleaveWidth, PolicyId } from './sim/store'
 import { TRACES } from './sim/workload'
 import type { WorkloadId } from './sim/workload'
@@ -60,7 +60,7 @@ import { createSky } from './world/sky'
  * URL parameters (for review and screenshots):
  *   lang=en|zh   theme=day|night   view=home|overview|stack   stack=0..5
  *   open=0..1    die=0..15   scale=1..12   labels=0|1   select=<id>  focus=<id>
- *   block=0..511 pins that block of the selected die (with die= or select=)
+ *   block=0..511 plane=0..31 pins that block of the selected die (with die= or select=)
  *   model=deepseek-v3|qwen3-235b|hunyuan3|kimi-k2|llama3-405b|llama4-maverick
  *   workload=toC|toB|coding|thinking
  *   policy=arrival|hbflex-pack|hbflex|greedy|flashaccel|tamer-pack|tamer-wear|tamer
@@ -240,11 +240,7 @@ async function boot(): Promise<void> {
   /** the compared run: the same requests (same seed and load) under another policy; drawn only as numbers */
   let simB: Sim | null = compare ? makeSim(scenario, compare) : null
 
-  /**
-   * The shown run records every page's owner for the page-by-page block view
-   * (tens of megabytes); a compared run and phones go without.
-   */
-  function makeSim(s: Scenario, policy: PolicyId = s.policy, shown = policy === s.policy): Sim {
+  function makeSim(s: Scenario, policy: PolicyId = s.policy): Sim {
     load = Math.min(1.5, suggestedLoad(s.model, s.workload, s.width, DEFAULT_SIM.maxBatch, s.memory) * s.loadScale)
     return createSim({
       model: s.model,
@@ -256,7 +252,6 @@ async function boot(): Promise<void> {
       memory: s.memory,
       hbmRole: s.hbmRole,
       evict: s.evict,
-      trackPages: shown && window.innerWidth > 900,
     })
   }
 
@@ -293,9 +288,7 @@ async function boot(): Promise<void> {
       hoverPoint.copy(hit!.point)
       const store = sim.store
       const w = store.width
-      const perStack = HBF.diesPerStack / w
-      // the die's interleave domain, as in domainDies(): dies k, k + 16/w, ...
-      const sb = (b.stack * perStack + (b.die % perStack)) * BLOCKS + b.block
+      const sb = blockId(w, b.stack * HBF.diesPerStack + b.die, b.plane, b.block)
       hoverSb = sb
       const st = store.state[sb]
       blockTip.show(x, y, {
@@ -453,19 +446,16 @@ async function boot(): Promise<void> {
     }
   }
 
-  /** The interleave domain of a core die, in the shown simulation. */
-  function domainOfDie(stack: number, die: number): number {
-    const perStack = HBF.diesPerStack / sim.store.width
-    return stack * perStack + (die % perStack)
-  }
+  /** The package-wide die a block of the shown simulation is on. */
+  const dieOfBlock = (sb: number): number => blockPlace(sim.store.width, sb).die
 
   function select(id: string | null): void {
     // clicking a block on a core die pins it for the page-by-page view; the
-    // pin stays while dies of its domain are selected
+    // pin stays while its die is selected
     const picked = id ? registry.get(id) : undefined
-    const dom = picked?.doc === 'coreDie' && picked.stack !== undefined && picked.die !== undefined ? domainOfDie(picked.stack, picked.die) : -1
-    if (dom >= 0 && hoverSb >= 0 && Math.floor(hoverSb / BLOCKS) === dom) pinnedSb = hoverSb
-    else if (dom < 0 || Math.floor(pinnedSb / BLOCKS) !== dom) pinnedSb = -1
+    const die = picked?.doc === 'coreDie' && picked.stack !== undefined && picked.die !== undefined ? picked.stack * HBF.diesPerStack + picked.die : -1
+    if (die >= 0 && hoverSb >= 0 && dieOfBlock(hoverSb) === die) pinnedSb = hoverSb
+    else if (die < 0 || pinnedSb < 0 || dieOfBlock(pinnedSb) !== die) pinnedSb = -1
     applyHighlight()
     selected = id
     picker.setSelected(id)
@@ -535,17 +525,13 @@ async function boot(): Promise<void> {
   })
   bus.on('scene:changed', () => hud.sync())
 
-  /** Live block statistics of one die (its interleave domain) or a whole stack. */
+  /** Live block statistics of one die or a whole stack. */
   function blockStats(def: ComponentDef): HTMLElement | null {
     if (def.stack === undefined || (def.doc !== 'coreDie' && def.doc !== 'stack')) return null
     if (def.stack >= sim.store.domains / (HBF.diesPerStack / sim.store.width)) return null
     const store = sim.store
     const w = store.width
-    const perStack = HBF.diesPerStack / w
-    const doms =
-      def.die !== undefined
-        ? [def.stack * perStack + (def.die % perStack)]
-        : Array.from({ length: perStack }, (_, k) => def.stack! * perStack + k)
+    const diesHere = def.die !== undefined ? [def.die] : Array.from({ length: HBF.diesPerStack }, (_, k) => k)
     let weights = 0
     let open = 0
     let validPages = 0
@@ -553,9 +539,10 @@ async function boot(): Promise<void> {
     let eraseSum = 0
     let eraseMax = 0
     let kvBlocks = 0
-    for (const d of doms) {
-      for (let b = 0; b < BLOCKS; b++) {
-        const sb = d * BLOCKS + b
+    for (const dieNo of diesHere) {
+      // a die's blocks are contiguous in the store: its 32 planes, 512 blocks each
+      const first = blockId(w, def.stack * HBF.diesPerStack + dieNo, 0, 0)
+      for (let sb = first; sb < first + HBF.planesPerDie * BLOCKS; sb++) {
         const st = store.state[sb]
         if (st === SbState.Weights) {
           weights++
@@ -588,14 +575,12 @@ async function boot(): Promise<void> {
       bar.append(seg)
       list.append(el('span', {}, `${label} ${((100 * count) / total).toFixed(1)}%`))
     }
-    const heading =
-      def.die !== undefined ? (w > 1 ? t('occ.pages.dieN', { n: w - 1 }) : t('occ.pages.die')) : t('occ.pages.stack')
+    const heading = def.die !== undefined ? t('occ.pages.die') : t('occ.pages.stack')
     const sec = el('section', { class: 'occ' },
       el('h3', {}, heading),
       bar,
       list,
-      // an open superblock is one open block row on each die of its domain
-      el('p', { class: 'occ__sub' }, t('occ.sub', { open: open * w, mean: (eraseSum / Math.max(1, kvBlocks)).toFixed(1), max: eraseMax })),
+      el('p', { class: 'occ__sub' }, t('occ.sub', { open, mean: (eraseSum / Math.max(1, kvBlocks)).toFixed(1), max: eraseMax })),
       el('p', { class: 'occ__note' }, t('occ.note', {
         model: MODELS[scenario.model].name,
         workload: t(`wl.${scenario.workload}.name`),
@@ -603,8 +588,8 @@ async function boot(): Promise<void> {
       })),
     )
     if (def.die !== undefined) {
-      // the pinned block of this die's domain, page by page; or how to pin one
-      if (pinnedSb >= 0 && doms.includes(Math.floor(pinnedSb / BLOCKS))) {
+      // the pinned block of this die, page by page; or how to pin one
+      if (pinnedSb >= 0 && dieOfBlock(pinnedSb) === def.stack * HBF.diesPerStack + def.die) {
         scope.update(sim, pinnedSb, follow?.id ?? -1)
         sec.append(scope.root)
       } else sec.append(el('p', { class: 'occ__note occ__hint' }, t('scope.pinHint')))
@@ -695,7 +680,7 @@ async function boot(): Promise<void> {
 
   /* ---- a followed session ------------------------------------------------------- */
   let follow: FollowInfo | null = null
-  /** the followed session's pages per superblock, for the block tip */
+  /** the followed session's pages per block, for the block tip */
   const followMine = new Map<number, number>()
   /** block under the cursor, block pinned for the page view, and erase-count range picked in the histogram */
   const hoverPoint = new THREE.Vector3()
@@ -713,7 +698,7 @@ async function boot(): Promise<void> {
     if (follow && follow.blocks.length) simView.setHighlight(st, follow.blocks.map((b) => b.sb), true)
     else if (wearSel) {
       wearList.length = 0
-      for (let sb = 0; sb < st.superblocks; sb++) {
+      for (let sb = 0; sb < st.blocks; sb++) {
         const e = st.erase[sb]
         if (e < wearSel.lo || e > wearSel.hi) continue
         // as in the histogram: weight blocks count once rotation involves them
@@ -794,7 +779,7 @@ async function boot(): Promise<void> {
         flyToId(def.id)
       },
     })
-    if (pinnedSb >= 0) crumbs.push({ label: t('trail.block', { b: pinnedSb % BLOCKS }) })
+    if (pinnedSb >= 0) crumbs.push({ label: t('trail.block', { p: blockPlace(sim.store.width, pinnedSb).plane, b: pinnedSb % BLOCKS }) })
     const hint =
       pinnedSb >= 0
         ? t('trail.hint.block')
@@ -809,8 +794,8 @@ async function boot(): Promise<void> {
   }
 
   /** Pin a block of a core die, as clicking it does. */
-  function pinBlock(stack: number, die: number, block: number): void {
-    hoverSb = domainOfDie(stack, die) * BLOCKS + block
+  function pinBlock(stack: number, die: number, plane: number, block: number): void {
+    hoverSb = blockId(sim.store.width, stack * HBF.diesPerStack + die, plane, block)
     select(`stack.${stack}.die.${die}`)
     hoverSb = -1
   }
@@ -861,6 +846,7 @@ async function boot(): Promise<void> {
       now: sim.now,
       selected,
       block: pinnedSb >= 0 ? pinnedSb % BLOCKS : null,
+      plane: pinnedSb >= 0 ? blockPlace(sim.store.width, pinnedSb).plane : null,
     })
     try {
       await navigator.clipboard.writeText(url)
@@ -1130,7 +1116,7 @@ async function boot(): Promise<void> {
         const b = (pinnedSb % BLOCKS) + (k === 'arrowright' ? 1 : -1)
         if (b >= 0 && b < BLOCKS) {
           e.preventDefault()
-          pinBlock(def.stack, def.die, b)
+          pinBlock(def.stack, def.die, blockPlace(sim.store.width, pinnedSb).plane, b)
         }
       }
     } else if (k >= '1' && k <= '6') focusStack(Number(k) - 1)
@@ -1153,8 +1139,10 @@ async function boot(): Promise<void> {
   // block=<0..511> pins that block of the selected die for the page-by-page view
   const pBlock = params.has('block') ? Number(params.get('block')) : NaN
   const selDef = selected ? registry.get(selected) : undefined
+  const planeParam = Number(params.get('plane'))
+  const pPlane = params.has('plane') && Number.isInteger(planeParam) && planeParam >= 0 && planeParam < HBF.planesPerDie ? planeParam : 0
   if (Number.isInteger(pBlock) && pBlock >= 0 && pBlock < BLOCKS && selDef?.stack !== undefined && selDef.die !== undefined) {
-    pinBlock(selDef.stack, selDef.die, pBlock)
+    pinBlock(selDef.stack, selDef.die, pPlane, pBlock)
   }
   if (settleMode) {
     for (let s = 0; s < N; s++) {

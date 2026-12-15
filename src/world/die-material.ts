@@ -97,7 +97,7 @@ void hbfPlan(inout vec3 albedo, inout vec3 emis, inout float rough, inout float 
   albedo = mix(uSeal, albedo, inner);
   // the selected die's seal ring carries the selection colour, softly
   if (selected) emis += uSel * (1.0 - inner) * mix(0.3, 0.55, uNight);
-  // (erases flash the erased block rows themselves, in the atlas)
+  // (erases flash the erased blocks themselves, in the atlas)
 
   // Power-TSV rows along both long edges.
   float inU = hbfBand(HBF_PU0, HBF_PU1, u, wu);

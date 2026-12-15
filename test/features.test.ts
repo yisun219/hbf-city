@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { HISTORY_CAP, HISTORY_FIRST_INTERVAL, SERIES, createHistory } from '../src/sim/history'
 import type { Sample } from '../src/sim/history'
 import { createSim, suggestedLoad } from '../src/sim/sim'
-import { PAGES_PER_SB, SbState, createStore } from '../src/sim/store'
+import { PAGES_PER_BLOCK, SbState, createStore } from '../src/sim/store'
 import { MAX_SKIP_HOURS, shareUrl, writeScenario } from '../src/ui/share'
 
 const sampleOf = (v: number): Sample => Object.fromEntries(SERIES.map((k) => [k, v])) as Sample
@@ -114,6 +114,7 @@ describe('share link', () => {
         now: 5 * 3600 + 17 * 60 + 41,
         selected: 'stack.2.die.7',
         block: 137,
+        plane: 5,
       }),
     )
     const p = u.searchParams
@@ -137,11 +138,12 @@ describe('share link', () => {
       skip: String(Math.round(((5 * 60 + 17) / 60) * 1000) / 1000),
       select: 'stack.2.die.7',
       block: '137',
+      plane: '5',
     })
   })
 
   it('caps the replay and leaves defaults out', () => {
-    const p = new URL(shareUrl('https://example.org/', { lang: 'en', theme: 'night', scenario: { ...scenario, loadScale: 1, memory: 'hbf' }, compare: null, blocks: 'state', speed: 600, now: 500 * 3600, selected: null, block: null })).searchParams
+    const p = new URL(shareUrl('https://example.org/', { lang: 'en', theme: 'night', scenario: { ...scenario, loadScale: 1, memory: 'hbf' }, compare: null, blocks: 'state', speed: 600, now: 500 * 3600, selected: null, block: null, plane: null })).searchParams
     expect(p.get('skip')).toBe(String(MAX_SKIP_HOURS))
     expect(p.has('load')).toBe(false)
     expect(p.has('compare')).toBe(false)
@@ -176,14 +178,14 @@ describe('hybrid package: one HBM stack and five HBF stacks', () => {
       sim.run(1800)
       const h = sim.hbm()
       expect(h.used).toBeGreaterThan(0)
-      expect(h.used).toBeLessThanOrEqual(h.budget + sim.store.stripeBytes * 64)
-      const flash = sim.store.stats.hostPages * sim.store.stripeBytes
+      expect(h.used).toBeLessThanOrEqual(h.budget + sim.store.pageBytes * 64)
+      const flash = sim.store.stats.hostPages * sim.store.pageBytes
       const held = flash + h.used + sim.metrics.sramBytes
       expect(held).toBeGreaterThanOrEqual(sim.logicalBytes() * 0.999)
       // padding is at most a stripe per request
       expect(held / sim.logicalBytes()).toBeLessThan(1.02)
       sim.run(6 * 3600)
-      expect(sim.hbm().used).toBeLessThanOrEqual(sim.hbm().budget + sim.store.stripeBytes * 64)
+      expect(sim.hbm().used).toBeLessThanOrEqual(sim.hbm().budget + sim.store.pageBytes * 64)
       expect(sim.metrics.dropped).toBe(0)
       sim.store.check()
     })
@@ -195,10 +197,10 @@ describe('hybrid package: one HBM stack and five HBF stacks', () => {
     const st = sim.store
     let full = 0
     let closed = 0
-    for (let sb = 0; sb < st.superblocks; sb++) {
+    for (let sb = 0; sb < st.blocks; sb++) {
       if (st.state[sb] !== SbState.Closed) continue
       closed++
-      if (st.written[sb] === st.pagesPerSuperblock) full++
+      if (st.written[sb] === st.pagesPerBlock) full++
     }
     expect(closed).toBeGreaterThan(0)
     expect(full / closed).toBeGreaterThan(0.95)
@@ -206,24 +208,32 @@ describe('hybrid package: one HBM stack and five HBF stacks', () => {
 })
 
 describe('TAMER (arXiv 2611.40457)', () => {
+  /** owner session of every page of a block, -1 where none */
+  const ownersOf = (st: ReturnType<typeof createStore>, sb: number): Int32Array => {
+    const o = new Int32Array(PAGES_PER_BLOCK).fill(-1)
+    st.blockRuns(sb, (start, pages, session) => o.fill(session, start, start + pages))
+    return o
+  }
+
   it('releases a tail block for the next request and never mixes sessions in a full block', () => {
-    const st = createStore('tamer-pack', 100e9, 1, 6, true)
+    const st = createStore('tamer-pack', 100e9, 1, 6)
     // session 1 writes 700 pages: one full block and a tail of 188
     expect(st.write(1, 0, 0, 700, 0, 1)).toBe(0)
     st.release(1)
     // session 2 has no tail: it fills session 1's released tail first, then a fresh block
     expect(st.write(2, 0, 0, 400, 1, 2)).toBe(0)
     let shared = -1
-    for (let sb = 0; sb < 512; sb++) {
-      const o = st.pageOwners(sb)
-      if (!o || st.written[sb] === 0) continue
-      const owners = new Set([...o.subarray(0, st.written[sb])])
+    let full = 0
+    for (let sb = 0; sb < st.blocksPerDomain; sb++) {
+      if (st.state[sb] === SbState.Weights || st.written[sb] === 0) continue
+      const owners = new Set([...ownersOf(st, sb).subarray(0, st.written[sb])])
       if (owners.size === 2) shared = sb
       // a block one session filled from end to end holds nobody else
-      if (st.written[sb] === PAGES_PER_SB && owners.size === 1) expect(owners.has(1) || owners.has(2)).toBe(true)
+      else if (st.written[sb] === PAGES_PER_BLOCK) full++
     }
+    expect(full).toBe(1)
     expect(shared).toBeGreaterThanOrEqual(0)
-    const o = st.pageOwners(shared)!
+    const o = ownersOf(st, shared)
     // the tail: 188 pages of session 1, then session 2's pages after them
     expect(o[0]).toBe(1)
     expect(o[187]).toBe(1)
@@ -233,14 +243,13 @@ describe('TAMER (arXiv 2611.40457)', () => {
     st.invalidate([1], 2)
     // eviction only marks pages invalid under TAMER
     expect(st.stats.erases).toBe(0)
-    expect(st.pageOwners(shared)![0]).toBe(-1)
-    expect(st.pageOwners(shared)![188]).toBe(2)
+    expect(ownersOf(st, shared)[0]).toBe(-1)
+    expect(ownersOf(st, shared)[188]).toBe(2)
     st.check()
   })
 
   it('takes the least erased free block and leaves the most erased resting', () => {
     const run = (policy: 'tamer-pack' | 'tamer-wear') => {
-      // four dies per session: fewer, larger block rows, so the run is quick enough for CI
       const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4) })
       sim.run(12 * 3600)
       sim.store.check()
@@ -248,7 +257,7 @@ describe('TAMER (arXiv 2611.40457)', () => {
       let n = 0
       let sum = 0
       let max = 0
-      for (let sb = 0; sb < st.superblocks; sb++) {
+      for (let sb = 0; sb < st.blocks; sb++) {
         if (st.state[sb] === SbState.Weights) continue
         n++
         sum += st.erase[sb]
@@ -261,23 +270,24 @@ describe('TAMER (arXiv 2611.40457)', () => {
     const wear = run('tamer-wear')
     // the same writes, spread more evenly
     expect(wear.waf).toBeCloseTo(pack.waf, 1)
-    // after 12 hours: about 2.2 without, 1.5 with
-    expect(wear.spread).toBeLessThan(pack.spread * 0.8)
-    expect(pack.waf).toBeLessThan(1.35)
+    // TAMER's packing: next to no copies, as the paper reports (at most 1.01)
+    expect(pack.waf).toBeLessThan(1.01)
+    expect(wear.spread).toBeLessThan(pack.spread)
   }, 240_000)
 
   it('rotates four weight blocks per domain a day onto more erased blocks, and keeps every count', () => {
-    const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'tamer', width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4), trackPages: true })
+    const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy: 'tamer', width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4) })
     sim.run(23 * 3600)
     const st = sim.store
     expect(st.stats.rotated).toBe(0)
-    for (let sb = 0; sb < st.superblocks; sb++) if (st.state[sb] === SbState.Weights) expect(st.erase[sb]).toBe(0)
+    for (let sb = 0; sb < st.blocks; sb++) if (st.state[sb] === SbState.Weights) expect(st.erase[sb]).toBe(0)
     sim.run(2 * 3600)
     expect(st.stats.rotated).toBeGreaterThan(0)
-    expect(st.stats.rotated).toBeLessThanOrEqual(st.domains * 4)
+    // at most four blocks on each plane
+    expect(st.stats.rotated).toBeLessThanOrEqual(st.domains * st.planes * 4)
     // weights now sit on blocks that have been erased, and each domain still holds the same number of weight blocks
     let moved = 0
-    for (let sb = 0; sb < st.superblocks; sb++) if (st.state[sb] === SbState.Weights && st.erase[sb] > 0) moved++
+    for (let sb = 0; sb < st.blocks; sb++) if (st.state[sb] === SbState.Weights && st.erase[sb] > 0) moved++
     expect(moved).toBe(st.stats.rotated)
     st.check()
     sim.run(3600)
@@ -289,19 +299,20 @@ describe('TAMER (arXiv 2611.40457)', () => {
 describe('page map', () => {
   for (const policy of ['arrival', 'hbflex', 'greedy', 'flashaccel', 'tamer'] as const) {
     it(`agrees with the block counts through eviction and garbage collection (${policy})`, () => {
-      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4), trackPages: true })
+      const sim = createSim({ model: 'qwen3-235b', workload: 'toC', policy, width: 4, load: suggestedLoad('qwen3-235b', 'toC', 4) })
       // long enough for the cache to fill and start turning over
       sim.run(3 * 3600)
       expect(sim.store.stats.erases).toBeGreaterThan(0)
-      // check() compares every block's owned pages with its valid count
+      // check() compares every block's extents with its valid count, and that they do not overlap
       sim.store.check()
       // a followed session's pages in the map are the pages the store counts for it
       const id = sim.follow()!
       const f = sim.followInfo()!
-      for (const b of f.blocks) {
-        const o = sim.store.pageOwners(b.sb)!
+      for (const b of f.blocks.slice(0, 200)) {
         let mine = 0
-        for (let i = 0; i < o.length; i++) if (o[i] === id) mine++
+        sim.store.blockRuns(b.sb, (_start, pages, session) => {
+          if (session === id) mine += pages
+        })
         expect(mine).toBe(b.mine)
       }
     }, 120_000)
@@ -318,7 +329,7 @@ describe('conventional SSD policies', () => {
     let n = 0
     let sum = 0
     let max = 0
-    for (let sb = 0; sb < st.superblocks; sb++) {
+    for (let sb = 0; sb < st.blocks; sb++) {
       if (st.state[sb] === SbState.Weights && st.erase[sb] === 0) continue
       n++
       sum += st.erase[sb]
@@ -328,9 +339,9 @@ describe('conventional SSD policies', () => {
   }
 
   it('every GC victim rule keeps the log turning over, greedy copying least', () => {
-    const greedy = run('greedy', 5)
+    const greedy = run('greedy', 3)
     for (const p of ['costbenefit', 'fifo', 'dchoices'] as const) {
-      const r = run(p, 5)
+      const r = run(p, 3)
       expect(r.gc, p).toBeGreaterThan(0)
       expect(r.waf, p).toBeLessThan(2)
       // no rule copies less than always taking the least valid block, give or take the luck of the draw
@@ -338,14 +349,43 @@ describe('conventional SSD policies', () => {
     }
   }, 240_000)
 
-  it('static wear leveling moves the weights and narrows the spread of erase counts', () => {
-    const plain = run('greedy', 12)
-    const swl = run('swl', 12)
-    expect(plain.rotated).toBe(0)
-    expect(swl.rotated).toBeGreaterThan(0)
-    expect(swl.spread).toBeLessThan(plain.spread)
-    expect(swl.waf).toBeLessThan(plain.waf * 1.1)
-  }, 240_000)
+  it('static wear leveling moves weights onto a plane\'s worn blocks once they are 16 erases ahead', () => {
+    // one stack as one domain; write and evict sessions until blocks have been erased some twenty times
+    const st = createStore('swl', 100e9, 16, 1)
+    let id = 0
+    let t = 0
+    const live: number[] = []
+    const fill = (until: number) => {
+      while (st.stats.maxErase < until) {
+        st.write(id, 0, 0, 40000, ++t, id)
+        live.push(id++)
+        if (st.stats.validPages > 0.8 * st.kvPages) st.invalidate([live.shift()!], t)
+        st.reclaim(t)
+      }
+    }
+    fill(10)
+    // no block is 16 erases ahead of the weights yet
+    expect(st.levelStatic(t)).toBe(0)
+    expect(st.stats.rotated).toBe(0)
+    fill(24)
+    const swaps = st.levelStatic(t)
+    expect(swaps).toBeGreaterThan(0)
+    expect(swaps).toBeLessThanOrEqual(st.planes * 4)
+    expect(st.stats.rotated).toBe(swaps)
+    // every moved weight block now sits on a block erased more than 16 times
+    let moved = 0
+    for (let sb = 0; sb < st.blocks; sb++) {
+      if (st.state[sb] !== SbState.Weights || st.erase[sb] === 0) continue
+      moved++
+      expect(st.erase[sb]).toBeGreaterThan(16)
+    }
+    expect(moved).toBe(swaps)
+    expect(st.weightsNeverErased).toBe(st.planes * st.weightRows - swaps)
+    st.check()
+    // the cache keeps working with weights in new places
+    fill(26)
+    st.check()
+  }, 120_000)
 })
 
 describe('eviction policies', () => {

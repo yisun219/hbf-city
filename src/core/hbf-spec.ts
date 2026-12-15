@@ -14,15 +14,13 @@
  *             May 2026, pp. 134-138 (CBA, 16-die stack, TSVs, logic die)
  *   FLASHACC  FlashAccel, arXiv 2607.10186 (array die over circuit die,
  *             per-plane R/W circuits, TSV strip, base-die controller + SRAM)
- *   HBFSUCKS  "HBF Sucks!", arXiv 2608.11668 (centre signal TSVs, edge power
- *             TSVs, distributed NAND subarrays)
  *   DASH      Kim et al., arXiv 2608.14333 (UCIe-A x64 module width, base-die
  *             scheduler/controller/SRAM)
  *   TAMER     arXiv 2611.40457 (host-side wear leveling: session packing and
  *             GC, wear-aware block selection, weight-KV rotation)
  * ==========================================================================*/
 
-export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'HBFSUCKS' | 'DASH' | 'GH100' | 'BAILIAN' | 'JEDEC' | 'TAMER'
+export type SourceKey = 'OCP' | 'HBFLEX' | 'SANDISK' | 'FLASHACC' | 'DASH' | 'GH100' | 'BAILIAN' | 'JEDEC' | 'TAMER'
 
 export interface SourceRef {
   key: SourceKey
@@ -40,7 +38,6 @@ export const SOURCES: Record<SourceKey, SourceRef> = {
     url: 'https://doi.org/10.1109/MC.2026.3670627',
   },
   FLASHACC: { key: 'FLASHACC', label: 'FlashAccel, arXiv 2607.10186', url: 'https://arxiv.org/abs/2607.10186' },
-  HBFSUCKS: { key: 'HBFSUCKS', label: '"HBF Sucks!", arXiv 2608.11668', url: 'https://arxiv.org/abs/2608.11668' },
   DASH: { key: 'DASH', label: 'DASH, arXiv 2608.14333', url: 'https://arxiv.org/abs/2608.14333' },
   GH100: { key: 'GH100', label: 'NVIDIA H100 Tensor Core GPU Architecture whitepaper (GH100)' },
   TAMER: { key: 'TAMER', label: 'TAMER, arXiv 2611.40457', url: 'https://arxiv.org/abs/2611.40457' },

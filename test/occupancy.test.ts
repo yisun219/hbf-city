@@ -39,29 +39,30 @@ describe('block atlas', () => {
 })
 
 describe('sim view', () => {
-  it('paints a superblock onto every plane of every die in its domain, and nowhere else', () => {
+  it('paints a block onto its own texel, and nowhere else', () => {
     const atlas = createOccupancyAtlas()
     const view = createSimView(atlas)
     view.setPalette('day', PALETTES.day)
     const store = createStore('hbflex', 0, 4)
     view.repaintAll(store)
-    // write one superblock's worth into domain 5 and repaint only what changed
+    // write one block's worth into domain 5 and repaint only what changed
     store.write(1, 5, 0, 512, 0)
     const before = atlas.data.slice()
     view.update(store, 1e9)
-    const changed = new Set<number>()
+    const changed: number[] = []
     for (let i = 0; i < atlas.data.length; i += 4) {
-      if (atlas.data[i] !== before[i] || atlas.data[i + 1] !== before[i + 1] || atlas.data[i + 2] !== before[i + 2]) {
-        changed.add(i / 4)
-      }
+      if (atlas.data[i] !== before[i] || atlas.data[i + 1] !== before[i + 1] || atlas.data[i + 2] !== before[i + 2]) changed.push(i / 4)
     }
-    const dies = domainDies(4, 5)
-    expect(changed.size).toBe(dies.length * HBF.planesPerDie)
-    for (const t of changed) {
-      const x = t % ATLAS.width
-      const y = Math.floor(t / ATLAS.width)
-      const die = Math.floor(y / HBF.blocksPerPlane) * ATLAS.diesPerRow + Math.floor(x / HBF.planesPerDie)
-      expect(dies).toContain(die)
-    }
+    // the first free block of the domain: block 0 on plane 0 of its first die
+    expect(changed).toHaveLength(1)
+    const [x, y] = atlasTexel(Math.floor(domainDies(4, 5)[0] / HBF.diesPerStack), domainDies(4, 5)[0] % HBF.diesPerStack, 0, 0)
+    expect(changed[0]).toBe(y * ATLAS.width + x)
+    // a second block's worth lands on the next plane of the same die
+    store.write(1, 5, 0, 512, 0)
+    const mid = atlas.data.slice()
+    view.update(store, 2e9)
+    const next: number[] = []
+    for (let i = 0; i < atlas.data.length; i += 4) if (atlas.data[i] !== mid[i] || atlas.data[i + 1] !== mid[i + 1] || atlas.data[i + 2] !== mid[i + 2]) next.push(i / 4)
+    expect(next).toEqual([changed[0] + 1])
   })
 })

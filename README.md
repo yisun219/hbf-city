@@ -26,7 +26,7 @@ has been erased.
 | | |
 |---|---|
 | ![中文界面，浅色模式](docs/zh-day.jpg) | ![A core die slid out of its stack: 32 planes in two rows around the signal-TSV strip, blocks coloured by state](docs/die-drawer.jpg) |
-| ![Wear view of a core die after a simulated day of the Coding trace: weight blocks grey, KV blocks orange by erase count](docs/die-wear.jpg) | ![The arrival-order baseline on Qwen3: write amplification near 4 and heavy GC traffic](docs/arrival-baseline.jpg) |
+| ![Wear view of a core die after a simulated day of the Coding trace: weight blocks grey, KV blocks orange by erase count](docs/die-wear.jpg) | ![The arrival-order baseline on Qwen3: heavy GC traffic](docs/arrival-baseline.jpg) |
 | ![The base die uncovered: UCIe PHYs, channel controllers, SRAM](docs/base-die.jpg) | ![Top-down plan of the package](docs/overview.jpg) |
 
 ## Using it
@@ -131,8 +131,8 @@ inspector prints the source next to each fact.
 | Array-limited read | 512 planes × 4 KiB / 4 µs ≈ 524 GB/s per stack | derived |
 
 Floor plans inside the stack are not public. The core die follows the
-published diagrams (FlashAccel Fig. 6c; "HBF Sucks" Fig. 2): signal TSVs in a
-centre strip, power TSVs along the long edges, planes in two rows. The base
+published diagram (FlashAccel Fig. 6c): signal TSVs in a centre strip and
+planes in two rows; the power TSVs along the long edges are an assumption. The base
 die follows OCP Fig. 1 functionally. The word-line staircases at the ends of
 each plane are generic 3D-NAND structure, not taken from those figures. The
 GPU follows the GH100 block diagram and is approximate.
@@ -151,16 +151,21 @@ garbage-collection work, added together because they share the same planes.
 | Models | DeepSeek-V3, Qwen3-235B-A22B, Hunyuan3, Kimi K2, Llama 3.1 405B (dense) and Llama 4 Maverick, the models the HBF papers evaluate; 8-bit weights and KV (one byte per element, as HBFlex assumes) rebuilt from their public configs (35,136 / 96,256 / 163,840 / 35,136 / 258,048 / 98,304 KV bytes per token). Llama 4's chunked attention is not modelled: its KV counts every layer for every token | Hugging Face configs |
 | Workload | Synthetic sessions from statistics computed from four 2-hour production traces: To-C chat, To-B API, Coding, Thinking | Qwen-Bailian traces (Wang et al., arXiv 2506.02634) |
 | Load | The default is the share of a trace one GPU sustains with HBFlex packing, with room to spare, from a small model of the iteration (batch by Little's law, length-biased contexts, the slowest domain, the prefill chunk on one or two domains, GC). The tests run every model and workload at it for eight hours and require that no queue builds | this simulator |
-| Writes | KV collects in base-die SRAM and is programmed a stripe at a time; one block number is used on all 32 planes of a die together, at one page number. A write the store cannot place yet stays in SRAM and is retried; no page is ever dropped | OCP §5.4, §5.7, §11.2.2 |
-| Eviction | Least-recently-used sessions are evicted when valid KV passes 90% of capacity, down to 85%, and a little at a time whenever a write finds no room anywhere (with blocks per session, capacity runs out in half-written blocks long before valid KV reaches 90%) | HBFlex §5.4 (90%); 85% and eviction on refused writes are this simulator's choice |
-| Policies | Five here and TAMER's three steps below, each a placement (one shared log in arrival order, a block per lifetime label, or blocks of its own per session) and a reclaim timing (at eviction, copying other sessions' valid pages out first; or delayed until a domain is 95% written, then fully stale blocks first and the least-valid ones at least a quarter stale, with two blocks per domain kept for GC copies). **Baseline: arrival order**, shared and immediate, a stand-in for HBFlex's baseline (11.98× in its Fig. 19), which the paper does not define. **HBFlex: packing only**, labels and immediate, the middle step of that figure (1.24× there). **HBFlex: full scheme**, labels and delayed (1.04× there): blocks labelled by root-request start time (the 10-minute window is this simulator's choice), GC copies keep their label, and a session whose interval has no open block opens a free one, or shares the one with the closest label once the domain has eight open or is down to its GC reserve. **Log + greedy GC**, shared and delayed: a log-structured FTL with greedy GC, whose write amplification Hu et al. analyse (SYSTOR 2009). **FlashAccel: per session**, blocks of its own per session and immediate, so nothing is ever copied | HBFlex §5.4, §6.4; FlashAccel §6.1 (arXiv 2607.10186); Park et al., IEEE CAL 2026 |
-| Package | Six HBF stacks (HBFlex), or FlashAccel's CLI configuration: one HBM3e stack on the last site (24 GB, 0.8 TB/s, as on an H200) and five HBF stacks, so the flash shrinks by a sixth. At most 12.2 GB of the HBM holds KV, the share DASH keeps (24.46 of 48 GB); the HBM then holds activations only (Son et al.), decode KV that spills its oldest stripes to flash once full (DASH §V-A), or each session's new KV until it fills an erase block (Park et al.'s buffered write-back; over budget the oldest buffers spill early, this simulator's rule). KV in HBM is read from HBM in parallel with the flash; evicting a session frees it unwritten | FlashAccel §7.1; DASH §V-A, §VI-F; Son et al., IEEE CAL 2026; Park et al., IEEE CAL 2026 |
+| Blocks | The store manages NAND blocks one by one, as HBFlex and TAMER do: one block number on one plane, 512 pages of 4 KiB (2 MiB), 1,572,864 in all. A write appends to an open block and then takes the next free one; free blocks are handed out plane after plane, so a long write runs on several planes at once. Every valid extent of a block is tracked, so any block can be shown page by page | HBFlex geometry; TAMER §III-B |
+| Writes | KV collects in base-die SRAM and is programmed 512 KiB (128 pages) at a time, a finished request's remainder at once with its last page padded. A write the store cannot place yet stays in SRAM and is retried; no page is ever dropped. Time is charged against a domain's whole bandwidth, not plane by plane | 512 KiB is this simulator's choice |
+| Eviction | Least-recently-used sessions are evicted when valid KV passes 90% of capacity, down to 85%, and a little at a time whenever a write finds no room anywhere | HBFlex §5.4 (90%); 85% and eviction on refused writes are this simulator's choice |
+| Policies | Five here and TAMER's three steps below, each a placement (one shared log in arrival order, a block per lifetime label, or blocks of its own per session) and a reclaim timing (at eviction, copying other sessions' valid pages out first; or delayed until a domain is 95% written, then fully stale blocks first and the least-valid ones at least a quarter stale, with two blocks per plane kept for GC copies). **Baseline: arrival order**, shared and immediate, a stand-in for HBFlex's baseline (11.98× in its Fig. 19), which the paper does not define. **HBFlex: packing only**, labels and immediate, the middle step of that figure (1.24× there). **HBFlex: full scheme**, labels and delayed (1.04× there): blocks labelled by root-request start time (the 10-minute window is this simulator's choice), GC copies keep their label, and a session whose interval has no open block opens a free one, or shares the one with the closest label once the domain has eight open or is down to its GC reserve. **Log + greedy GC**, shared and delayed: a log-structured FTL with greedy GC, whose write amplification Hu et al. analyse (SYSTOR 2009). **FlashAccel: per session**, blocks of its own per session and immediate, so nothing is ever copied | HBFlex §5.4, §6.4; FlashAccel §6.1 (arXiv 2607.10186); Park et al., IEEE CAL 2026 |
+| Package | Six HBF stacks (HBFlex), or FlashAccel's CLI configuration: one HBM3e stack on the last site (24 GB, 0.8 TB/s, as on an H200) and five HBF stacks, so the flash shrinks by a sixth. At most 12.2 GB of the HBM holds KV, the share DASH keeps (24.46 of 48 GB); the HBM then holds activations only (Son et al.), decode KV that spills its oldest pages to flash once full (DASH §V-A), or each session's new KV until it fills an erase block (Park et al.'s buffered write-back; over budget the oldest buffers spill early, this simulator's rule). KV in HBM is read from HBM in parallel with the flash; evicting a session frees it unwritten | FlashAccel §7.1; DASH §V-A, §VI-F; Son et al., IEEE CAL 2026; Park et al., IEEE CAL 2026 |
 
 
 With one HBM stack the KV budget fills within minutes at full load, so nearly
-every KV byte still reaches flash; the HBM saves only KV evicted before it is
-spilled (well under 1% on the traces here), while the flash loses a sixth of
-its capacity and bandwidth. HBM+HBF designs whose gains come from moving
+every KV byte still reaches flash (the HBM spares it under 1% of the writes),
+and the flash loses a sixth of its capacity and bandwidth. What the HBM does
+change is how the KV arrives: it leaves the HBM a session at a time, in long
+runs, so a block mixes fewer sessions. With HBFlex's labels over 24 simulated
+hours of Qwen3 To-C, write amplification is 1.11× with the HBM holding
+activations only, 1.01× with DASH's decode buffering and 1.00× with buffered
+write-back. HBM+HBF designs whose gains come from moving
 weights (HMA's expert migration, Mem-Village's layer streaming, H3's shared
 read-only context, the pooling paper's weights in HBM) or from cluster-level
 placement are not modelled.
@@ -173,27 +178,29 @@ delayed, takes entirely invalid blocks first, and copies out a block only if
 none is left and it is at most half valid. *+ wear-aware*: allocation takes
 the least erased free block, reclaim the least erased entirely invalid block,
 and copy victims are ranked by valid pages in steps of 5% of a block, then by
-erase count. *Full scheme*: every 24 hours each domain's four least erased
+erase count. *Full scheme*: every 24 hours each plane's four least erased
 weight blocks swap with its most erased resting blocks, when the target still
-ends up more erased than the source. TAMER chooses blocks per plane; here its
-rules run per interleave domain, whose block rows are far coarser, so its
-write amplification here (1.03–1.27× over 48 simulated hours) is above the
-paper's 1.01×, and the benefit of rotation, which builds up over months, does
-not show in a run of days beyond the weights visibly moving.
+ends up more erased than the source. Allocation and rotation work plane by
+plane as in the paper; the free pool and the reclaim thresholds are kept per
+interleave domain. Its write amplification here is 1.000–1.002× (the paper
+reports at most 1.01×), and wear-aware selection brings the most-erased block
+from 1.17× to 1.12× of the mean after 24 simulated hours. The benefit of
+rotation builds up over months and does not show in a run of days beyond the
+weights visibly moving.
 
 **What an SSD would do.** Five policies treat the KV cache as a conventional
 flash translation layer would, with one log per domain and delayed reclaim,
 and differ in the block garbage collection copies out: the fewest valid pages
 (greedy; Hu et al., SYSTOR 2009), the best benefit over cost,
 (1 − u) × age ÷ (1 + u) (Rosenblum and Ousterhout, 1992), the block written
-longest ago (a circular log), or the fewest valid pages among ten drawn at
+longest ago (as a circular log cleans, entirely invalid blocks still first), or the fewest valid pages among ten drawn at
 random (d-choices; Van Houdt, SIGMETRICS 2013). The fifth adds an SSD's wear
 leveling to greedy: writes take the least erased free block, and the weights
 move onto a worn block once it is 16 erases ahead (threshold-triggered static
 wear leveling, as surveyed by Gal and Toledo, 2005, and in Chang et al.,
 DAC 2007; the threshold and the 10-minute check are this simulator's choice).
-Over 30 simulated hours of Qwen3 To-C their write amplification is 1.18–1.23×,
-and static wear leveling brings the most-erased block from 1.42× to 1.15× of
+Over 24 simulated hours of Qwen3 To-C their write amplification is 1.12–1.16×,
+and static wear leveling brings the most-erased block from 1.52× to 1.27× of
 the mean.
 
 **Eviction** is a separate choice: least recently used (HBFlex §5.4), first
@@ -201,9 +208,10 @@ cached first out, or the workload-aware policy of Wang et al. (USENIX ATC
 2025), which evicts the session least likely to be reused soon, from an
 exponential fitted to the reuse times of sessions with the same number of
 turns. With terabytes of flash nearly every returning conversation finds its
-KV under any of them (99.6–100% in the runs above), so the policy mostly
-changes which blocks go stale: FIFO eviction lets KV die in the order it was
-written and lowered HBFlex's write amplification from 1.17× to 1.09×.
+KV under any of them (99.6–100% over 24 simulated hours of Qwen3 To-C), so the
+policy mostly changes which blocks go stale: FIFO eviction lets KV die in the
+order it was written and lowered HBFlex's write amplification from 1.08× to
+1.05×.
 
 Apart from TAMER and the SSD wear-leveling policy, the policies do no wear leveling: free blocks are taken in queue order.
 OCP §11.4 recommends enabling base-die or host-controlled wear leveling; they
@@ -228,14 +236,25 @@ Simplifications that matter:
   context again: that raises turnovers, not write amplification.
 - Eviction runs in 5% batches (90% down to 85%), so GC comes in bursts; the
   Live panel averages GC copies and erases over about five simulated minutes.
-- Write amplification depends strongly on the interleave width: wider domains
-  make coarser erase units (one block row on every die of the domain). "Near 4" for arrival order holds at one die per
-  session; at 16 dies it is far higher.
-- Base-die SRAM capacity is not enforced. At 16 dies per session a request's open
-  stripe is 2 MiB, and staged KV can exceed the package's 240 MB; the Live
-  panel shows that in red rather than stalling.
+- Write amplification by policy, over 24 simulated hours of Qwen3 To-C at the
+  suggested load (8 hours for arrival order at 16 dies), against HBFlex's
+  11.98×, 1.24× and 1.04× (its Fig. 19) and TAMER's at most 1.01×:
+
+  | Dies per session | Arrival order | HBFlex: packing only | HBFlex: full | FlashAccel | TAMER |
+  |---|---|---|---|---|---|
+  | 1 | 1.63× | 1.34× | 1.08× | 1.000× | 1.002× |
+  | 4 | 2.10× | 1.74× | 1.09× | 1.000× | 1.001× |
+  | 16 | 2.51× | 2.28× | 1.07× | 1.000× | 1.000× |
+
+  DeepSeek-V3 at one die: 1.68×, 1.38×, 1.04×, 1.000×, 1.002×. The immediate-
+  reclaim policies copy more as a domain widens, because more sessions share
+  each block; the arrival-order baseline here is this simulator's stand-in,
+  not HBFlex's undefined one.
+- Base-die SRAM capacity is not enforced. A request stages up to 512 KiB
+  before each program, about 130 MB across a typical batch; past the
+  package's 240 MB the Live panel shows it in red rather than stalling.
 - The "first wear-out" projection uses how fast the mean erase count of the
-  16 most-erased blocks has grown since the KV cache was written over twice,
+  512 most-erased blocks has grown since the KV cache was written over twice,
   which leaves the first fill out, and appears two simulated hours after that.
 - Estimates: 1.5 ms block erase, 0.5 ms launch overhead per iteration, 50%
   of dense FP8 peak, a 4,000-request queue limit.
@@ -252,7 +271,7 @@ being written light blue, invalid KV pink, free grey; a followed session's
 blocks white in dark mode and near-black in light mode, with every other block
 dimmed, so they stand out by lightness alone. Structure: compute
 violet, SRAM green, UCIe and other links copper-orange, signal TSVs steel,
-power TSVs copper. An erase flashes the erased block row red for a moment.
+power TSVs copper. An erase flashes the erased block red for a moment.
 Wear is a single orange ramp (light to dark in light mode, dark to bright in
 dark mode), with weight blocks, which are never erased here, in grey.
 The block colours were checked with a colour-vision validator in both modes:
@@ -271,11 +290,10 @@ vision.
 - OCP Table 3 counts 16 banks per channel; this model uses HBFlex's 32 planes
   per die. One host channel per die follows OCP §4.3; OCP Fig. 4 shows another
   arrangement.
-- Block colours come from the simulator, not from a measurement, and its
-  block unit is coarser than HBFlex's per-plane blocks, so its write
-  amplification is not HBFlex's published number. The gap is widest for
-  packing alone: with immediate reclaim a coarse block mixes many sessions,
-  and evicting any of them copies the rest.
+- Block colours come from the simulator, not from a measurement. It manages
+  blocks per plane as HBFlex and TAMER do, but keeps the free pool and the
+  reclaim thresholds per interleave domain and times a domain as a whole, so
+  its numbers are close to the published ones, not identical.
 
 ## How it is built
 

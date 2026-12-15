@@ -40,8 +40,8 @@ export function rowStart(globalDie: number, block: number): number {
 export interface OccupancyAtlas {
   texture: THREE.DataTexture
   data: Uint8Array
-  /** paint one block index on all 32 planes of a die */
-  paintRow(globalDie: number, block: number, r: number, g: number, b: number, a: number): void
+  /** paint one block: one block number on one plane of a die */
+  paintBlock(globalDie: number, plane: number, block: number, r: number, g: number, b: number, a: number): void
   /** schedule an upload; uploads are throttled because mipmaps rebuild each time */
   touch(): void
   flush(nowMs: number): void
@@ -67,15 +67,12 @@ export function createOccupancyAtlas(): OccupancyAtlas {
   return {
     texture,
     data,
-    paintRow(globalDie, block, r, g, b, a) {
-      let o = rowStart(globalDie, block) * 4
-      for (let p = 0; p < HBF.planesPerDie; p++) {
-        data[o] = r
-        data[o + 1] = g
-        data[o + 2] = b
-        data[o + 3] = a
-        o += 4
-      }
+    paintBlock(globalDie, plane, block, r, g, b, a) {
+      const o = (rowStart(globalDie, block) + plane) * 4
+      data[o] = r
+      data[o + 1] = g
+      data[o + 2] = b
+      data[o + 3] = a
     },
     touch() {
       pending = true

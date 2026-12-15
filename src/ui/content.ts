@@ -22,7 +22,7 @@ import { fmtBytes, fmtRate } from '../core/util'
  * INSPECTOR NOTES — what each component is, with every number sourced, in
  * English and 简体中文 side by side so the two cannot drift apart.
  *
- * Fact sources: OCP / HBFlex / Sandisk / FlashAccel / "HBF Sucks" / DASH /
+ * Fact sources: OCP / HBFlex / Sandisk / FlashAccel / DASH /
  * GH100 (see core/hbf-spec.ts), 'derived' for arithmetic on sourced numbers,
  * and 'estimate' where no public document gives the value. A claim the model
  * cannot back is either absent or written as a caveat.
@@ -310,12 +310,12 @@ function build(l: Lang): Record<string, ComponentDoc> {
       ],
       caveats: [
         L(
-          'Real HBF die floor plans are not public. This one follows published diagrams (FlashAccel Fig. 6c, “HBF Sucks” Fig. 2).',
-          '真实的 HBF die 平面布局没有公开，这里按已发表的示意图画（FlashAccel 图 6c、“HBF Sucks”图 2）。',
+          'Real HBF die floor plans are not public. This one follows a published diagram (FlashAccel Fig. 6c) for the centre strip of signal TSVs and the planes on either side; the power TSVs along the long edges are this model’s assumption.',
+          '真实的 HBF die 平面布局没有公开。中间的信号 TSV 带和两侧的 plane 按已发表的示意图画（FlashAccel 图 6c）；沿两条长边的电源 TSV 是本模型的假设。',
         ),
         L(
-          'Block colours come from the serving simulator. It programs a block index on all 32 planes of a die together, so the planes of one die always look alike.',
-          'block 颜色来自推理服务仿真。仿真在一层 die 的 32 个 plane 上同时使用同一个 block 号，所以同一层 die 的各个 plane 看起来总是一样。',
+          'Block colours come from the serving simulator, which tracks every block on its own: one block number on one plane. Writes take free blocks plane after plane, so neighbouring planes fill in step but each has its own pattern.',
+          'block 颜色来自推理服务仿真。仿真逐个跟踪每个 block：一个 plane 上的一个 block 号。写入时按 plane 依次取空块，所以相邻的 plane 差不多同步写满，但各有各的图样。',
         ),
         L(
           'The word-line staircases at the ends of each plane are generic 3D-NAND structure; the cited diagrams do not show them.',
@@ -334,7 +334,6 @@ function build(l: Lang): Record<string, ComponentDoc> {
         { key: 'HBFLEX', where: L('geometry and timing', '几何与时序') },
         { key: 'OCP', where: L('§4.1, §4.3, §5.4.1, §5.7, §11.2.2, §11.5', '§4.1、§4.3、§5.4.1、§5.7、§11.2.2、§11.5') },
         { key: 'FLASHACC', where: L('Fig. 3, Fig. 6c', '图 3、图 6c') },
-        { key: 'HBFSUCKS', where: L('Fig. 2', '图 2') },
       ],
     },
 
@@ -357,7 +356,7 @@ function build(l: Lang): Record<string, ComponentDoc> {
       caveats: [L('Columns are sampled and widened for visibility.', '柱子是抽样画的，并且加粗了。')],
       sources: [
         { key: 'SANDISK', where: L('Fig. 2', '图 2') },
-        { key: 'HBFSUCKS', where: L('Fig. 2', '图 2') },
+        { key: 'FLASHACC', where: L('Fig. 6c', '图 6c') },
         { key: 'OCP', where: '§4.1' },
       ],
     },
@@ -366,9 +365,9 @@ function build(l: Lang): Record<string, ComponentDoc> {
       title: L('Power TSVs', '电源 TSV'),
       subtitle: L('supply columns along the long edges', '沿两条长边的供电柱'),
       tldr: L('Wide copper vias that deliver power to every core die.', '给每层 core die 供电的粗铜通孔。'),
-      caveats: [L('Columns are sampled and widened for visibility; their placement follows “HBF Sucks” Fig. 2.', '柱子是抽样画的，并且加粗了；位置参照“HBF Sucks”图 2。')],
+      caveats: [L('Columns are sampled and widened for visibility. Their placement along the long edges is this model’s assumption; no public document shows where an HBF die’s power TSVs are.', '柱子是抽样画的，并且加粗了。把它们放在两条长边上是本模型的假设：没有公开资料给出 HBF die 上电源 TSV 的位置。')],
       sections: [],
-      sources: [{ key: 'HBFSUCKS', where: L('Fig. 2', '图 2') }],
+      sources: [{ key: 'SANDISK', where: L('Fig. 2 (dies joined by TSVs)', '图 2（die 之间用 TSV 连接）') }],
     },
 
     gpu: {
@@ -574,8 +573,8 @@ function build(l: Lang): Record<string, ComponentDoc> {
         {
           heading: L('What one stack can do', '一个堆叠能做多少'),
           body: L(
-            `About ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB of KV is little next to terabytes of flash: at full load the HBM fills within minutes, after which nearly every KV byte still reaches flash, only later. It saves writes only for KV evicted before it is spilled, and it costs a sixth of the flash, its capacity and its bandwidth.`,
-            `约 ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB 的 KV 空间，和几个 TB 的闪存比起来很小：满负载下几分钟就满了，之后几乎每个 KV 字节仍会写进闪存，只是晚一些。只有在刷出之前就被淘汰的 KV 才真正省下了写入；代价是少了六分之一的闪存容量和带宽。`,
+            `About ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB of KV is little next to terabytes of flash: at full load the HBM fills within minutes, after which nearly every KV byte still reaches flash, only later, and the flash has lost a sixth of its capacity and bandwidth. What changes is how the KV arrives: it leaves the HBM a session at a time, in long runs, so a flash block mixes fewer sessions and garbage collection copies far less.`,
+            `约 ${((HBM.stackBytes * HBM.kvShare) / 1e9).toFixed(0)} GB 的 KV 空间，和几个 TB 的闪存比起来很小：满负载下几分钟就满了，之后几乎每个 KV 字节仍会写进闪存，只是晚一些，而闪存少了六分之一的容量和带宽。变化在于 KV 到达闪存的方式：它从 HBM 出来时是一个会话一个会话、成段写出的，一个闪存 block 里混进的会话更少，垃圾回收要搬的页少得多。`,
           ),
         },
       ],
@@ -643,7 +642,7 @@ export function trustNotes(): string[] {
         '高度默认放大 12 倍（工具栏“高度”按钮或 V 键可切回真实比例），电路模块也抬高了，便于看清。',
         '拆开堆叠、把 die 抽出来，都只是为了看清楚；键合的 die 之间只隔几微米。',
         'block 颜色来自推理服务仿真，不是实测。请求是合成的，按公开的 Qwen-Bailian trace 算出的统计量生成。',
-        '仿真在一层 die 的 32 个 plane 上同时使用同一个 block 号（block 号按 OCP §5.7，同一 die 用同一页号按 §11.2.2），所以它的 block 比 HBFlex 的单 plane block 粗，写放大也和 HBFlex 发表的数字不同。',
+        '仿真按单个 plane 上的 block（512 页，2 MiB）管理闪存，和 HBFlex、TAMER 一样。回收的门槛和挑哪个 block 按交织域（1 层 die 时就是一层 die）统计，而不是逐个 plane；请求的 KV 每攒够 512 KiB 编程一次。计时按交织域的总带宽算，不逐个 plane 计时。',
         '每次迭代的时间取两者中较大的：计算时间，以及最忙交织域的读、编程和遗留 GC 时间之和（它们共用 plane，所以相加）。专家路由按均匀分布假设。',
         '只有选 TAMER 的策略才做磨损均衡。OCP §11.4 建议开启 base die 或主机控制的磨损均衡；其余策略特意不做，让磨损视图显示没有它时的样子。TAMER 按 plane 挑块，这里按交织域执行它的规则。',
         '没有仿真数据刷新（OCP §11.5：通常每 24–48 小时一次，读到产品规定的次数后也要刷新），所以这里权重 block 不会磨损，除非 TAMER 的轮换把权重搬到别的 block 上。',
@@ -655,7 +654,7 @@ export function trustNotes(): string[] {
         'Heights are exaggerated 12× by default (the Height button or V switches to true scale). Circuit blocks are raised for legibility.',
         'Opening a stack and sliding a die out are viewing aids; bonded dies sit microns apart.',
         'Block colours come from a serving simulator, not a measurement. Requests are synthetic, drawn from statistics computed from the published Qwen-Bailian traces.',
-        'The simulator allocates a block index on all 32 planes of a die together (block number as in OCP §5.7, one page number per die as in §11.2.2), so its blocks are coarser than HBFlex’s per-plane blocks and its write amplification differs from HBFlex’s published numbers.',
+        'The simulator manages flash one block at a time, a block being 512 pages (2 MiB) on one plane, as HBFlex and TAMER do. Reclaim thresholds and the choice of what to reclaim are per interleave domain (a die, at one die per session) rather than per plane; a request’s KV is programmed 512 KiB at a time. Time is charged against a domain’s whole bandwidth, not plane by plane.',
         'Iteration time is the larger of compute and the busiest interleave domain’s reads + programs + leftover GC (they share planes, so they add). Routing assumes uniform expert selection.',
         'Only the TAMER policies level wear. OCP §11.4 recommends enabling base-die or host-controlled wear leveling; the other policies leave it out so the wear view shows wear without it. TAMER chooses blocks per plane; here its rules run per interleave domain.',
         'Data refresh is not simulated (OCP §11.5: typically every 24–48 hours, and after a product-specific number of reads), so weight blocks never wear here unless TAMER’s rotation moves the weights onto other blocks.',

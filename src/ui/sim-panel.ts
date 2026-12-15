@@ -6,7 +6,7 @@ import type { Palette } from '../core/theme'
 import { MODELS, activeBytesPerToken } from '../sim/models'
 import type { ModelId } from '../sim/models'
 import type { History, SeriesKey } from '../sim/history'
-import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, domainDies } from '../sim/store'
+import { LABEL_WINDOW, POLICIES, SbState, WIDTHS, blockPlace, domainDies } from '../sim/store'
 import type { InterleaveWidth, PolicyId } from '../sim/store'
 import { EVICT_POLICIES, HBM_ROLES } from '../sim/sim'
 import type { EvictPolicy, FollowInfo, HbmRole, Sim } from '../sim/sim'
@@ -490,7 +490,7 @@ export function createSimPanel(
   const cmpSpecs: CmpSpec[] = [
     { key: 'cmp.waf', series: 'waf', floor: 1, get: (x) => `${x.waf().toFixed(2)}×`, num: (x) => x.waf(), lower: true },
     { key: 'cmp.gc', series: 'gcBps', get: (x) => rateS(x.metrics.gcBps), num: (x) => x.metrics.gcBps, lower: true },
-    { key: 'cmp.erases', series: 'eraseRowsPerSec', get: (x) => `${(x.metrics.erasesPerSec * x.store.width).toFixed(2)}/s`, num: (x) => x.metrics.erasesPerSec, lower: true },
+    { key: 'cmp.erases', series: 'eraseBlocksPerSec', get: (x) => `${x.metrics.erasesPerSec.toFixed(0)}/s`, num: (x) => x.metrics.erasesPerSec, lower: true },
     { key: 'cmp.wear', series: 'wearMax', get: (x) => String(x.store.stats.maxErase), num: (x) => x.store.stats.maxErase, lower: true },
     {
       key: 'cmp.life',
@@ -636,7 +636,7 @@ export function createSimPanel(
             : f.turn < f.turns
               ? `${turn} · ${t('fol.evicted', { t: dur(f.nextAt - sim.now).join(' ').trim() })}`
               : `${turn} · ${t('fol.gone')}`
-    const kvBytes = f.kvPages * sim.store.stripeBytes
+    const kvBytes = f.kvPages * sim.store.pageBytes
     const rows: [string, string][] = [
       [t('fol.ctx'), f.status === 'evicted' ? '—' : t('fol.tokens', { n: whole(f.ctxTokens) })],
       [t('fol.kv'), f.blocks.length === 1 ? t('fol.kvv1', { b: mib(kvBytes) }) : t('fol.kvv', { b: mib(kvBytes), n: f.blocks.length })],
@@ -668,13 +668,14 @@ export function createSimPanel(
           i.style.flexGrow = String(n)
           return i
         }
-        const blk = b.sb % HBF.blocksPerPlane
+        const at = blockPlace(w, b.sb)
+        const blk = at.block
         const open = b.state === SbState.Open
         cells.push(
           el('span', {
             class: `fol__blk${open ? ' fol__blk--open' : ''}`,
             role: 'listitem',
-            title: t(open ? 'fol.blk.open' : 'fol.blk', { b: blk, m: b.mine, o: others, i: invalid, u: unwritten }),
+            title: t(open ? 'fol.blk.open' : 'fol.blk', { d: at.die % HBF.diesPerStack, p: at.plane, b: blk, m: b.mine, o: others, i: invalid, u: unwritten }),
           },
           el('span', { class: 'fol__bar' }, seg(b.mine, 'fol__mine'), seg(others, 'fol__other'), seg(invalid, 'fol__inv'), seg(unwritten, 'fol__free')),
           el('span', { class: 'fol__id' }, String(blk)),
@@ -699,7 +700,7 @@ export function createSimPanel(
     reads: tile('tile.reads', 'readBps', rateS),
     writes: tile('tile.writes', 'kvWriteBps', rateS),
     gc: tile('tile.gc', 'gcBps', rateS),
-    erases: tile('tile.erases', 'eraseRowsPerSec', (v) => `${v.toFixed(v < 10 ? 2 : 0)}/s`),
+    erases: tile('tile.erases', 'eraseBlocksPerSec', (v) => `${v.toFixed(v < 10 ? 1 : 0)}/s`),
     waf: tile('tile.waf', 'waf', (v) => `${v.toFixed(2)}×`),
     turn: tile('tile.turn', 'turnovers', (v) => `${v.toFixed(2)}×`),
     wear: tile('tile.wear', 'wearMax', (v) => v.toFixed(0)),
@@ -797,24 +798,27 @@ export function createSimPanel(
    */
   function drawHist(sim: Sim, sel: { lo: number; hi: number } | null): void {
     const st = sim.store
+    // the store counts blocks per erase count; weights that were never erased are left out unless the policy rotates them
+    const h = st.eraseCounts
+    const idle = st.spec.rotate === true ? 0 : st.weightsNeverErased
+    const at = (e: number) => (h[e] ?? 0) - (e === 0 ? idle : 0)
     let max = 0
     let n = 0
     let sum = 0
     let sq = 0
-    const counts = (sb: number) => st.state[sb] !== SbState.Weights || st.spec.rotate === true || st.erase[sb] > 0
-    for (let sb = 0; sb < st.superblocks; sb++) {
-      if (!counts(sb)) continue
-      const e = st.erase[sb]
-      if (e > max) max = e
-      n++
-      sum += e
-      sq += e * e
+    for (let e = 0; e < h.length; e++) {
+      const k = at(e)
+      if (k <= 0) continue
+      max = e
+      n += k
+      sum += k * e
+      sq += k * e * e
     }
     // one bar per erase count while they fit, wider bins after that
     const width = Math.max(1, Math.ceil((max + 1) / HIST_BINS))
     const bins = Math.max(1, Math.ceil((max + 1) / width))
     histCount.fill(0)
-    for (let sb = 0; sb < st.superblocks; sb++) if (counts(sb)) histCount[Math.floor(st.erase[sb] / width)]++
+    for (let e = 0; e <= max; e++) histCount[Math.floor(e / width)] += Math.max(0, at(e))
     let peak = 1
     for (let i = 0; i < bins; i++) peak = Math.max(peak, histCount[i])
     const bw = SW / bins
@@ -976,9 +980,7 @@ export function createSimPanel(
       const sramMB = x.sramBytes / 1e6
       tl.writes.set(wrV, wrU, t('sub.sram', { a: sramMB.toFixed(0), b: sramCap }), sramMB > sramCap ? 'bad' : '')
       tl.gc.set(gcV, gcU, '', x.gcBps > x.kvWriteBps ? 'bad' : '')
-      // the store counts superblock erases; a superblock spans one block row on each die of its domain
-      const rows = x.erasesPerSec * sim.store.width
-      tl.erases.set(rows.toFixed(rows < 10 ? 2 : 0), '/s', t('sub.rows'))
+      tl.erases.set(x.erasesPerSec.toFixed(x.erasesPerSec < 10 ? 1 : 0), '/s', t('sub.blocks'))
 
       const c = sim.capacity()
       const inv = c.reclaimable
@@ -992,7 +994,7 @@ export function createSimPanel(
         o: (c.open * 100).toFixed(0),
         f: (c.free * 100).toFixed(0),
       })
-      capTotal.textContent = `${((sim.store.kvPages * sim.store.stripeBytes) / 2 ** 40).toFixed(2)} TiB`
+      capTotal.textContent = `${((sim.store.kvPages * sim.store.pageBytes) / 2 ** 40).toFixed(2)} TiB`
       const hb = sim.hbm()
       if (hb.bps > 0) {
         const [spV, spU] = rate(x.spillBps)
