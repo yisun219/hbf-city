@@ -72,8 +72,8 @@ function build(l: Lang): Record<string, ComponentDoc> {
         {
           heading: L('In LLM serving', '在推理服务中'),
           body: L(
-            'Weights are written when the model is loaded and read for every token, so they are striped across all channels and planes (OCP §13.3.1). KV cache is written during prefill and decode and read back on every decode step; its layout is left to the host (OCP §13.3.2). The spec suggests keeping weights and KV cache in separate channel groups for endurance (OCP §13.3.3). This simulator does not: weights fill the first block rows of every die.',
-            '权重在加载模型时写入、每个 token 都要读，所以条带化铺满所有通道和 plane（OCP §13.3.1）。KV 缓存在 prefill 和解码阶段写入，每个解码步都要读回，布局由主机决定（OCP §13.3.2）。规范建议出于寿命考虑，把权重和 KV 放在不同的通道组里（OCP §13.3.3）；本仿真没有这样做，权重占每层 die 最前面的若干 block 行。',
+            'Weights are written when the model is loaded and read for every token, so they are striped across all channels and planes (OCP §13.3.1). KV cache is written during prefill and decode and read back on every decode step; its layout is left to the host (OCP §13.3.2). The spec suggests keeping weights and KV cache in separate channel groups for endurance (OCP §13.3.3). This simulator does not: when the model is loaded, weights fill the first block numbers of every plane.',
+            '权重在加载模型时写入、每个 token 都要读，所以条带化铺满所有通道和 plane（OCP §13.3.1）。KV 缓存在 prefill 和解码阶段写入，每个解码步都要读回，布局由主机决定（OCP §13.3.2）。规范建议出于寿命考虑，把权重和 KV 放在不同的通道组里（OCP §13.3.3）；本仿真没有这样做：加载模型时，权重占每个 plane 最前面的若干个 block 号。',
           ),
         },
       ],
